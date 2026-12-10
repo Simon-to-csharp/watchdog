@@ -1,0 +1,128 @@
+# -*- coding: utf-8 -*-
+# 管什么：把"已下载并校验通过的包"交给**当前已安装且摘要已登记**的 升级看门狗.ps1 执行，
+#         并记录这次安装的状态供界面轮询。
+# 不管什么：**绝不执行下载包里的 ps1/bat**、不自己解压覆盖、不重启 DSH、不做远程 HTTP 入口。
+"""安装入口（方案 §4「只复用现有安装器」）。
+
+信任模型：
+- 只认「本机安装目录里那份、且摘要与登记值一致」的升级脚本；
+- 下载包里的 升级看门狗.ps1 只作为**未来版本**的可信基线，本次不执行；
+- 参数用 argv 列表传递（不拼 shell 字符串）；
+- 升级器作为独立进程存活，本进程只记录状态。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import subprocess
+import sys
+import threading
+import time
+
+from . import errors, logx, paths
+
+# 已登记的可信脚本摘要（发布时由构建流程写入 assets/trusted_updater.json）。
+# 缺文件或摘要不匹配一律拒绝安装——这比"猜一个能跑就行"重要。
+TRUST_FILE = "trusted_updater.json"
+
+_state = {"state": "idle", "version": "", "path": "", "startedAt": None,
+          "finishedAt": None, "rc": None, "message": ""}
+_guard = threading.Lock()
+_proc: subprocess.Popen | None = None
+
+
+def _trust_path() -> str:
+    return os.path.join(paths.resource_dir(), "assets", TRUST_FILE)
+
+
+def load_trust() -> dict:
+    import json
+    path = _trust_path()
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+        if isinstance(doc, dict) and doc.get("sha256"):
+            return doc
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def updater_path() -> str:
+    """当前安装目录里的升级脚本（与 exe 同级）。"""
+    return os.path.join(paths.exe_dir(), "升级看门狗.ps1")
+
+
+def verify_updater() -> dict:
+    """核对本机升级脚本是否就是登记过的那份。返回 {ok, path, sha256, reason}。"""
+    path = updater_path()
+    if not os.path.isfile(path):
+        return {"ok": False, "path": path, "sha256": "", "reason": "updater_missing"}
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+    except OSError as exc:
+        return {"ok": False, "path": path, "sha256": "", "reason": "updater_unreadable:%s" % type(exc).__name__}
+    digest = h.hexdigest()
+    trust = load_trust()
+    expect = (trust.get("sha256") or "").strip().lower()
+    if not expect:
+        # 没有登记表：拒绝安装，但把实际摘要给出来，方便发布流程补登记
+        return {"ok": False, "path": path, "sha256": digest, "reason": "trust_not_registered"}
+    if digest != expect:
+        return {"ok": False, "path": path, "sha256": digest, "reason": "updater_digest_mismatch"}
+    return {"ok": True, "path": path, "sha256": digest, "reason": ""}
+
+
+def status() -> dict:
+    with _guard:
+        return dict(_state)
+
+
+def install(zip_path: str, version: str) -> dict:
+    """启动升级脚本。zip_path 必须是已下载并校验过的缓存文件。"""
+    global _proc
+    with _guard:
+        if _state["state"] == "installing":
+            return dict(_state)
+    if not os.path.isfile(zip_path):
+        raise errors.AppError(400, errors.INVALID_REQUEST, "待安装的包不存在（请先下载并校验）")
+    check = verify_updater()
+    if not check["ok"]:
+        raise errors.AppError(503, errors.CAPABILITY_UNAVAILABLE,
+                              "本机升级脚本不可信，已拒绝安装（%s）" % check["reason"],
+                              {"reason": check["reason"],
+                               "updaterSha256": check["sha256"],
+                               "nextAction": "run_upgrade_script_manually"})
+    # 参数用列表传递，不拼 shell；不执行下载包里的任何脚本
+    argv = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+            "-File", check["path"], "-Zip", zip_path]
+    with _guard:
+        _state.update({"state": "installing", "version": version, "path": zip_path,
+                       "startedAt": int(time.time() * 1000), "finishedAt": None,
+                       "rc": None, "message": ""})
+    logx.log("update.install", "启动升级脚本", version=version, zip=zip_path)
+    try:
+        _proc = subprocess.Popen(argv, cwd=paths.exe_dir(),
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 close_fds=True)
+    except OSError as exc:
+        with _guard:
+            _state.update({"state": "failed", "finishedAt": int(time.time() * 1000),
+                           "message": "启动失败：%s" % type(exc).__name__})
+        raise errors.AppError(503, errors.CAPABILITY_UNAVAILABLE,
+                              "无法启动升级脚本", {"reason": type(exc).__name__})
+
+    def _watch():
+        rc = _proc.wait()
+        with _guard:
+            _state.update({"state": "done" if rc == 0 else "failed",
+                           "finishedAt": int(time.time() * 1000), "rc": rc,
+                           "message": "" if rc == 0 else "升级脚本退出码 %d" % rc})
+        logx.log("update.install", "升级脚本结束", rc=rc)
+
+    threading.Thread(target=_watch, name="update-install", daemon=True).start()
+    return status()
