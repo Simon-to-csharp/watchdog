@@ -18,6 +18,11 @@ import time
 from . import errors, logx, paths
 
 SCOPES = ("logs", "updates", "upgradeBackups")
+# 2.1.6 / C：旧备份目录（软件根的 升级备份\）单独一个 scope，**默认不选**，必须显式传。
+# 它可能装着升级回滚用的数据快照，误删代价高，所以不放进默认集合。
+OPTIONAL_SCOPES = ("legacyBackups",)
+ALL_SCOPES = SCOPES + OPTIONAL_SCOPES
+DEFAULT_SCOPES = SCOPES
 DEFAULT_LOG_RETENTION_DAYS = 7
 MIN_LOG_RETENTION_DAYS = 1
 MAX_LOG_RETENTION_DAYS = 365
@@ -53,22 +58,25 @@ def legacy_backup_dir() -> str:
     而 scriptDir 在开发机上是软件根（工具目录），所以这里取 exe_dir 的上一级做探测，
     同时也会命中 exe 同级的 `升级备份`。两处都查，找到哪个报哪个。
     """
-    # 旧备份可能出现在三个位置，逐级向上找：
-    #   1) exe 同级（便携版把脚本放 exe 旁的常见布局）
-    #   2) exe 上一级（开发机：脚本在 015-DSH看门狗\ 根、exe 在 运行\ 或 源码\）
-    #   3) 再上一级（源码态：exe_dir = 源码\，旧备份在 015-DSH看门狗\ 即上两级）
+    # 2.1.6 / C：向上最多 4 层，每层只检查 "升级备份" 这一个名字。
+    # 绝不扫盘、不做通配、不递归枚举——找不到就返回空串，调用方跳过。
+    # 实际布局：
+    #   运行\DSH看门狗_V2.1.x\exe      → 上 3 层是 015-DSH看门狗\
+    #   运行\exe（1.0 布局）            → 上 2 层
+    #   源码\app.py（开发态 exe_dir）    → 上 2 层
     exe_dir = paths.exe_dir()
-    candidates = [
-        os.path.join(exe_dir, "升级备份"),
-        os.path.join(os.path.dirname(exe_dir), "升级备份"),
-        os.path.join(os.path.dirname(os.path.dirname(exe_dir)), "升级备份"),
-    ]
-    for path in candidates:
+    probe = exe_dir
+    for _ in range(5):                     # 0..4 层
         try:
-            if os.path.isdir(path):
-                return path
+            cand = os.path.join(probe, "升级备份")
+            if os.path.isdir(cand):
+                return cand
         except OSError:
-            continue
+            pass
+        parent = os.path.dirname(probe)
+        if not parent or parent == probe:
+            break
+        probe = parent
     return ""
 
 
@@ -206,7 +214,15 @@ def _run_scope(scope: str, days: int, dry_run: bool) -> dict:
                 skipped.append({"path": name, "reason": type(exc).__name__})
         return {"deleted": deleted, "bytesFreed": bytes_freed, "skipped": skipped}
 
-    root = updates_dir() if scope == "updates" else upgrade_backups_dir()
+    if scope == "legacyBackups":
+        # 2.1.6 / C：软件根下的旧 升级备份\。找不到就跳过（不扫盘、不报错）。
+        legacy = legacy_backup_dir()
+        if not legacy:
+            return {"deleted": 0, "bytesFreed": 0, "skipped": [],
+                    "note": "未发现旧备份目录（跳过）"}
+        root = legacy
+    else:
+        root = updates_dir() if scope == "updates" else upgrade_backups_dir()
     doomed, skipped = _scan_flat(root)
     for full, name, size, kind in doomed:
         if dry_run:
@@ -228,16 +244,17 @@ def parse_body(body) -> dict:
     body = body if isinstance(body, dict) else {}
     raw_scopes = body.get("scopes")
     if raw_scopes is None:
-        scopes = list(SCOPES)
+        # 默认只做三项安全的；legacyBackups 必须显式点名
+        scopes = list(DEFAULT_SCOPES)
     else:
         if not isinstance(raw_scopes, list) or not raw_scopes:
-            raise errors.invalid("scopes 必须是非空数组", allowed=list(SCOPES))
+            raise errors.invalid("scopes 必须是非空数组", allowed=list(ALL_SCOPES))
         scopes = []
         for item in raw_scopes:
-            if not isinstance(item, str) or item not in SCOPES:
-                raise errors.invalid("scopes 只接受 logs, updates, upgradeBackups",
+            if not isinstance(item, str) or item not in ALL_SCOPES:
+                raise errors.invalid("scopes 只接受 %s" % ", ".join(ALL_SCOPES),
                                      field="scopes", got=str(item)[:40],
-                                     allowed=list(SCOPES))
+                                     allowed=list(ALL_SCOPES))
             if item not in scopes:
                 scopes.append(item)
 
@@ -272,6 +289,18 @@ def cleanup(body) -> dict:
                    "skipped": [{"path": "(scope)", "reason": type(exc).__name__}]}
         result["scopes"][scope] = out
         result["bytesFreedTotal"] += int(out.get("bytesFreed") or 0)
+
+    # legacyBackups 真删后，若目录已空则连目录本身一起删掉（需求："真删后目录消失"）
+    if "legacyBackups" in opts["scopes"] and not opts["dryRun"]:
+        legacy = legacy_backup_dir()
+        if legacy:
+            try:
+                if not os.listdir(legacy):
+                    os.rmdir(legacy)
+                    result["legacyBackupDir"] = ""
+                    result["legacyNote"] = "旧备份目录已清理并移除。"
+            except OSError:
+                pass
 
     legacy = legacy_backup_dir()
     if legacy:

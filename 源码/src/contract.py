@@ -376,7 +376,8 @@ SCHEMAS = {
     "CleanupData": _obj({
         "scopes": _obj({"logs": _ref("CleanupScopeResult"),
                         "updates": _ref("CleanupScopeResult"),
-                        "upgradeBackups": _ref("CleanupScopeResult")}),
+                        "upgradeBackups": _ref("CleanupScopeResult"),
+                        "legacyBackups": _ref("CleanupScopeResult")}),
         "bytesFreedTotal": _s("integer"),
         "dryRun": _s("boolean"),
         "logRetentionDays": _s("integer"),

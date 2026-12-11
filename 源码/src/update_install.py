@@ -37,16 +37,30 @@ def _trust_path() -> str:
 
 
 def load_trust() -> dict:
+    """读登记表。2.1.6 / B：允许缺 version、generatedAt 等附加字段，只看 sha256。
+
+    老包（2.1.5 及以前）的登记里只有 sha256/batSha256/note/source，没有版本与时间。
+    为了不因"少一个字段"就把能装的包判成不可信，这里只要求 sha256 存在且是 64 位小写十六进制。
+    """
     import json
+    import re
     path = _trust_path()
     try:
         with open(path, "r", encoding="utf-8") as fh:
             doc = json.load(fh)
-        if isinstance(doc, dict) and doc.get("sha256"):
-            return doc
     except (OSError, ValueError):
-        pass
-    return {}
+        return {}
+    if not isinstance(doc, dict):
+        return {}
+    sha = str(doc.get("sha256") or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", sha):
+        return {}
+    out = dict(doc)
+    out["sha256"] = sha
+    # 兼容：这些字段可有可无，缺了补空串，不参与判定
+    out.setdefault("version", "")
+    out.setdefault("generatedAt", "")
+    return out
 
 
 def updater_path() -> str:

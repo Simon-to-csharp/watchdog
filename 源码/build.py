@@ -42,6 +42,13 @@ WORK = os.path.join(TEMP_BUILD, "build")
 DIST_APP = os.path.join(DIST, APP_NAME)
 VERSION_FILE = os.path.join(ROOT, "VERSION.txt")
 
+# 2.1.6：随包注入的升级脚本二件套来自**软件根**（UPPER 的上一级），不是源码目录里的副本。
+# build.py 必须按这份真实来源算摘要，否则登记值与包内文件对不上——2.1.4 就是这么坏的。
+UPDATER_SRC_DIR = os.path.dirname(UPPER)
+UPDATER_PS1 = os.path.join(UPDATER_SRC_DIR, "升级看门狗.ps1")
+UPDATER_BAT = os.path.join(UPDATER_SRC_DIR, "升级看门狗.bat")
+TRUST_FILE = os.path.join(ROOT, "assets", "trusted_updater.json")
+
 # (源文件, zip 内文件名)。WorkBuddy 验收要求前三个必须随包。
 # 2.0.12 提示词收敛：prompt 接口按 kind 各读一份独立正文，随包拷这两份。
 # 旧的 `看门狗2.0-上手提示词.md` 不再随包，也不再是必需条目（仓库里保留为历史归档）。
@@ -50,7 +57,11 @@ DOC_MAP = [
     (os.path.join(DOCS, "README-给使用者.md"), "使用说明.md"),
     (VERSION_FILE, "VERSION.txt"),
     (os.path.join(DOCS, "新机部署验收.md"), "新机部署验收.md"),
-] + [(os.path.join(DOCS, rel.split("/")[-1]), rel) for rel in PROMPT_DOCS]
+] + [(os.path.join(DOCS, rel.split("/")[-1]), rel) for rel in PROMPT_DOCS] + [
+    # 2.1.6：升级脚本二件套也进构建流程（此前靠手工注入，导致登记与包内文件对不上）
+    (UPDATER_PS1, "升级看门狗.ps1"),
+    (UPDATER_BAT, "升级看门狗.bat"),
+]
 REQUIRED_ENTRIES = [
     APP_NAME + "/" + EXE_NAME,
     APP_NAME + "/使用说明.md",
@@ -59,6 +70,9 @@ REQUIRED_ENTRIES = [
 ] + [APP_NAME + "/" + rel for rel in PROMPT_DOCS] + [
     APP_NAME + "/_internal/assets/openapi.json",
     APP_NAME + "/_internal/assets/buildinfo.json",
+    APP_NAME + "/升级看门狗.ps1",
+    APP_NAME + "/升级看门狗.bat",
+    APP_NAME + "/_internal/assets/trusted_updater.json",
 ]
 
 
@@ -118,6 +132,47 @@ def run_pyinstaller() -> None:
     if proc.returncode != 0:
         raise SystemExit("PyInstaller 失败，退出码 %d（中间日志在 ..\\临时\\构建\\build\\）" % proc.returncode)
     print("      ok，耗时 %.1fs" % (time.time() - t0))
+
+
+def _sha256_file(path: str) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def write_trust_manifest(ver: str) -> str:
+    """按**将被注入包内**的那份升级脚本重算摘要，写 assets/trusted_updater.json。
+
+    为什么要重算：客户端只执行摘要与登记值一致的升级脚本。登记滞后一版，那一版的
+    "更新"按钮就永久装不上（503 updater_digest_mismatch），只能手动跑脚本。
+    2.1.4 的包就是这么坏的：包内脚本 4f582e32、登记 5972914b。
+    """
+    for path in (UPDATER_PS1, UPDATER_BAT):
+        if not os.path.isfile(path):
+            raise SystemExit("找不到升级脚本：%s（随包二件套必须存在于软件根）" % path)
+    ps1_sha = _sha256_file(UPDATER_PS1)
+    bat_sha = _sha256_file(UPDATER_BAT)
+    doc = {
+        "sha256": ps1_sha,
+        "batSha256": bat_sha,
+        "version": ver,
+        "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "note": "本包内升级脚本的登记摘要。客户端只执行摘要匹配的这份；"
+                "下载包内的同名单脚本不作为本次安装入口。",
+        "source": "build.py 打包时按软件根的 升级看门狗.ps1 计算",
+    }
+    os.makedirs(os.path.dirname(TRUST_FILE), exist_ok=True)
+    tmp = TRUST_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        json.dump(doc, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        fh.write("\n")
+    os.replace(tmp, TRUST_FILE)
+    print("      trusted_updater.json <- %s（sha256=%s… version=%s）"
+          % (os.path.relpath(UPDATER_PS1, UPDATER_SRC_DIR), ps1_sha[:16], ver))
+    return ps1_sha
 
 
 def stage_docs(ver: str) -> None:
@@ -194,8 +249,33 @@ def verify_zip(zip_path: str, ver: str) -> None:
         print("        " + n)
     print("      _internal 条目=%d  顶层散落文件=%d" % (len(internal), len(stray)))
     print("      包内 VERSION.txt=%s（期望 %s）" % (ver_txt, ver))
+    # 2.1.6：回读包内升级脚本，重新算摘要，必须与包内登记的 trusted_updater.json 一致。
+    # 这一条是硬门禁：不一致就直接让 build 失败，绝不产出"更新按钮装不上"的包。
+    trust_line = ""
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            ps1_bytes = zf.read(APP_NAME + "/升级看门狗.ps1")
+            trust_raw = zf.read(APP_NAME + "/_internal/assets/trusted_updater.json")
+        import hashlib
+        actual = hashlib.sha256(ps1_bytes).hexdigest()
+        trust = json.loads(trust_raw.decode("utf-8"))
+        registered = (trust.get("sha256") or "").strip().lower()
+        if not registered:
+            trust_line = "缺 sha256 字段"
+        elif actual != registered:
+            trust_line = "登记=%s… 包内=%s…" % (registered[:16], actual[:16])
+        else:
+            trust_line = ""
+            print("      [信任摘要] PASS：登记 = 包内脚本 = %s…（64 位全等）" % actual[:16])
+    except KeyError as exc:
+        trust_line = "包内缺文件 %s" % exc
+    except Exception as exc:  # noqa: BLE001 解析失败也算失败
+        trust_line = "%s: %s" % (type(exc).__name__, exc)
+
     legacy = [n for n in names if n.endswith("/文档/看门狗2.0-上手提示词.md")]
     bad = []
+    if trust_line:
+        bad.append("信任摘要不一致（%s）——该包的\"更新\"按钮会装不上" % trust_line)
     if legacy:
         bad.append("旧教材仍被打进包（2.0.12 起不再随包）：%s" % ", ".join(legacy))
     if missing:
@@ -215,6 +295,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="DSH 看门狗可复现打包脚本")
     ap.add_argument("--skip-build", action="store_true", help="跳过 PyInstaller，复用 ..\\临时\\构建\\dist\\（需先完整打过一次）")
     ap.add_argument("--out", default=None, help="zip 输出路径（默认 ..\\发布包\\DSH看门狗_<版本>.zip）")
+    ap.add_argument("--no-trust-rewrite", action="store_true",
+                    help="只用现有 assets/trusted_updater.json，不重新生成（自检用：验门禁真会拦错）")
     args = ap.parse_args(list(sys.argv[1:] if argv is None else argv))
 
     ver = read_version()
@@ -223,6 +305,12 @@ def main(argv=None) -> int:
     print("版本 %s，zip -> %s" % (ver, zip_path))
 
     write_contract(ver)
+    # 必须在 PyInstaller 之前写：assets/ 会被 spec 原样打进 _internal/assets
+    if args.no_trust_rewrite:
+        print("[0.5/4] 跳过信任登记生成（--no-trust-rewrite，只用现有登记）")
+    else:
+        print("[0.5/4] 生成升级脚本信任登记")
+        write_trust_manifest(ver)
     if not args.skip_build:
         run_pyinstaller()
     stage_docs(ver)

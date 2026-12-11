@@ -230,7 +230,8 @@ ROUTE_SPECS = [
     dict(m="POST", t="/v2/maintenance/cleanup", h="h_maintenance_cleanup", auth="session",
          cap="maintenanceCleanup", data="CleanupData",
          sum="按 scope 清理旧日志/下载缓存/升级备份（dryRun 只统计）",
-         body=[["scopes", "array", "logs|updates|upgradeBackups，缺省=全部"],
+         body=[["scopes", "array", "logs|updates|upgradeBackups，缺省=前三项；"
+                                  "legacyBackups 须显式传"],
                ["logRetentionDays", "integer", "日志保留天数 1–365，缺省 7"],
                ["dryRun", "boolean", "true 时只统计不删"]],
          resp=["scopes", "bytesFreedTotal", "dryRun", "logRetentionDays",
