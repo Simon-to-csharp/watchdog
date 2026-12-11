@@ -112,7 +112,7 @@ curl -s -H "X-Wb-Session-Id: <WorkBuddy自己的会话id>" \
 - 把 `state.inbox.available` 当成自己的留言数量。它是全局计数。
 - 只用 `peek`。未指定收件人的留言要靠 `claim(includeUnassigned:true)`。
 - `claim` 后漏 `ack`。消息会停在 `claimed` 直到租约过期。
-- 用 `afterSeq` 取增量。会话事件增量使用 `sinceSeq`。
+- 取会话事件：先带 `sinceSeq` 取增量（增量通常不会被截断）；首次或要复盘再显式放大 `maxBytes`。默认只给最近 50 条 / 64KB，`truncated=true` 时按 `nextSinceSeq` 继续翻；要全量就传 `maxBytes=0`。`afterSeq` 已废弃。
 - 控制台直接发送非 UTF-8 中文。把 JSON 写成 UTF-8 文件并用 `--data-binary`。
 - 自检失败后继续投递。必须停下并报告错误码原文。
 

@@ -1,8 +1,8 @@
 {
   "batSha256": "d280b0402109bfc0daafdd4cef02f204dca25377580bc19af8e22a22eed25328",
-  "generatedAt": "2026-12-11T13:59:01Z",
+  "generatedAt": "2026-12-11T15:23:54Z",
   "note": "本包内升级脚本的登记摘要。客户端只执行摘要匹配的这份；下载包内的同名单脚本不作为本次安装入口。",
   "sha256": "fa0737dcd3d28bf695f1ed7bbdb4c6d892cac6091f1ec59b28df2b679bfac2d7",
   "source": "build.py 打包时按软件根的 升级看门狗.ps1 计算",
-  "version": "V2.1.14"
+  "version": "V2.1.15"
 }

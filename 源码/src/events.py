@@ -15,8 +15,10 @@ import json
 
 from . import dsh_read, errors
 
-DEFAULT_MAX_RECORDS = 200
-DEFAULT_MAX_BYTES = 262144
+# 2.1.15：默认收紧。实测"不传参"会端回 257,739 字节 / 163 条，而调用方多数只是想
+# 问"有没有新消息"。全量能力保留（maxBytes=0 或传大值），但不再当默认。
+DEFAULT_MAX_RECORDS = 50
+DEFAULT_MAX_BYTES = 65536
 MAX_RECORDS = 500
 MIN_BYTES = 1024
 MAX_BYTES = 1048576
@@ -80,7 +82,17 @@ def parse_args(query: dict) -> dict:
         if "maxRecords" not in query:
             # 只给了 maxMessages：按它的语义等价映射到 maxRecords，避免"传了没反应"
             max_records = max(1, min(int(max_messages), MAX_RECORDS))
-    max_bytes = _int_param(query, "maxBytes", MIN_BYTES, MAX_BYTES, DEFAULT_MAX_BYTES)
+    # 2.1.15：maxBytes=0 表示**不限**（拿全量，与 2.1.14 及以前的行为一致）。
+    # 其它值仍按 MIN_BYTES..MAX_BYTES 校验；传大值按值执行（上限 MAX_BYTES）。
+    raw_bytes = query.get("maxBytes")
+    if isinstance(raw_bytes, list):
+        raw_bytes = raw_bytes[0] if raw_bytes else None
+    unlimited_bytes = False
+    if raw_bytes is not None and str(raw_bytes).strip() == "0":
+        max_bytes = 0
+        unlimited_bytes = True
+    else:
+        max_bytes = _int_param(query, "maxBytes", MIN_BYTES, MAX_BYTES, DEFAULT_MAX_BYTES)
 
     # 2.1.0 / N-006：返回形状。未给 = records（旧入口必有 records）。
     shape = _str_param(query, "shape") or DEFAULT_SHAPE
@@ -114,6 +126,7 @@ def parse_args(query: dict) -> dict:
             "maxRecords": max_records, "maxMessages": max_messages,
             "maxBytes": max_bytes, "types": types, "fields": fields,
             "shape": shape, "excludeSystemInjection": exclude_sys,
+            "maxBytesUnlimited": unlimited_bytes,
             "deprecatedParameters": deprecated}
 
 
@@ -232,18 +245,28 @@ def fetch(gw, session_id: str, args: dict) -> dict:
 
     truncated_by = "none"
     max_records = int(args["maxRecords"])
-    trimmed_by_records = len(candidates) > max_records
+    # 2.1.15：maxBytes=0 表示"要全量"，此时**不再按 maxRecords 截断**——
+    # 否则传 0 只拿到 50 条，与"拿全量"的语义矛盾。
+    unlimited_bytes_early = bool(args.get("maxBytesUnlimited")) or int(args["maxBytes"]) <= 0
+    trimmed_by_records = (not unlimited_bytes_early) and len(candidates) > max_records
     if trimmed_by_records:
         candidates = candidates[:max_records]
         truncated_by = "records"
 
     budget = int(args["maxBytes"])
+    unlimited = bool(args.get("maxBytesUnlimited")) or budget <= 0
     kept, kept_raw = [], []
     used = 0
     for ev in candidates:
         rec = project(ev, args["fields"])
         trial_raw = kept_raw + [ev]
         trial = kept + [rec]
+        # 2.1.15：maxBytes=0（不限）时不做字节预算，但仍受 maxRecords 限制；
+        # 这条路径要保留旧的"全量"能力。
+        if unlimited:
+            kept = trial
+            kept_raw = trial_raw
+            continue
         payload = _build_payload(trial, trial_raw, args, upstream_coverage,
                                  True, None, truncated_by)
         cost = _envelope_size(payload)
@@ -285,5 +308,16 @@ def fetch(gw, session_id: str, args: dict) -> dict:
         next_since = args["sinceSeq"]
 
     has_more = truncated_by != "none"
-    return _build_payload(kept, kept_raw, args, upstream_coverage,
+    data = _build_payload(kept, kept_raw, args, upstream_coverage,
                           has_more, next_since, truncated_by)
+    # 2.1.15：显式给一个布尔，调用方不用自己推 truncatedBy。
+    # truncated = 这一页被任何原因截断了（records / bytes / upstream）。
+    data["truncated"] = bool(has_more)
+    # 截断时必须给 nextSinceSeq，指向"已返回最后一条之后"；
+    # 若 kept 为空但被 upstream 截断，回填传入的 sinceSeq（沿用 N-013 口径）。
+    if data["truncated"] and data.get("nextSinceSeq") is None:
+        data["nextSinceSeq"] = args["sinceSeq"] if incremental else None
+    data["maxBytesUnlimited"] = bool(args.get("maxBytesUnlimited"))
+    data["maxRecords"] = int(args["maxRecords"])
+    data["maxBytes"] = int(args["maxBytes"])
+    return data

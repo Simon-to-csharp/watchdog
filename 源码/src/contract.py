@@ -258,6 +258,14 @@ SCHEMAS = {
         "truncatedBy": _s("string", enum=["records", "bytes", "upstream", "none"]),
         "coverage": _s("string", enum=["complete", "partial", "unavailable"]),
         "deprecatedParameters": _arr(_s("string")),
+        # 2.1.15：默认收紧后给明确的截断标志与本次生效的限额
+        "truncated": _s("boolean",
+                        description="本页是否被截断（按条数/字节/上游任一原因）。"
+                                    "true 时用 nextSinceSeq 继续翻页。"),
+        "maxBytesUnlimited": _s("boolean",
+                                description="是否显式传了 maxBytes=0（不限字节，拿全量）"),
+        "maxRecords": _s("integer", description="本次生效的记录数上限（默认 50）"),
+        "maxBytes": _s("integer", description="本次生效的字节上限（默认 65536；0=不限）"),
     }, ["shape", "count", "recordCount", "truncatedBy", "hasMore"]),
 
     "SessionData": _obj({"instanceId": _s("string"), "dshSessionId": _s("string"),

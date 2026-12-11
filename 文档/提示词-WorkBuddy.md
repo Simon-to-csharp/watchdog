@@ -146,7 +146,7 @@ curl -s -X POST -H "X-Wb-Session-Id: <你的会话 id>" \
 - claim 后漏 ack。消息会停在 claimed 直到租约过期。
 - 把 7789 当默认端口。2.0 永不使用 7789。
 - 指定端口被占后自行顺延。应报告 409。
-- 使用 `afterSeq` 取新事件。增量使用 `sinceSeq`。
+- 取会话事件：**先带 `sinceSeq` 取增量**；首次或要复盘再显式放大 `maxBytes`。默认只给最近 50 条 / 64KB，`truncated=true` 时按 `nextSinceSeq` 继续翻；要全量就传 `maxBytes=0`。`afterSeq` 已废弃，不要再用。
 - 控制台直接发送非 UTF-8 中文。用 UTF-8 JSON 文件和 `--data-binary`。
 - 两个 AI 同时向用户输出。遵守单一出口。
 

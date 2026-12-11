@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "DSH 看门狗 2.0 API",
-    "version": "2.1.0",
+    "version": "2.1.15",
     "description": "仅回环访问（127.0.0.1）。免头接口：/status、/openapi.json、/v2/prompts/*。auth=session 的路由缺 X-Wb-Session-Id 返回 401 CLIENT_AUTH_REQUIRED；auth=owner 另需 X-Watchdog-Owner（数据目录 owner.key 的一行）。X-Wb-Session-Id 是调用方标识，不是身份认证。未知路径 404 ROUTE_NOT_FOUND；已知路径方法错 405 METHOD_NOT_ALLOWED；未知查询参数或请求字段 400 UNKNOWN_PARAMETER。"
   },
   "servers": [
@@ -1849,50 +1849,60 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object",
-                "properties": {
-                  "clientMessageId": {
-                    "type": "string",
-                    "description": "幂等键"
-                  },
-                  "text": {
-                    "type": "string",
-                    "description": "正文"
-                  },
-                  "instanceId": {
-                    "type": "string",
-                    "description": "实例（可选）"
-                  },
-                  "dshSessionId": {
-                    "type": "string",
-                    "description": "DSH 会话（可选）"
-                  },
-                  "workspaceId": {
-                    "type": "string",
-                    "description": "工作区（可选，缺会话时用于建会话）"
-                  },
-                  "replyTo": {
-                    "type": "string",
-                    "description": "回复某条消息（可选）"
-                  },
-                  "newSession": {
+                "oneOf": [
+                  {
                     "type": "object",
-                    "description": "从握手派生新会话（可选）"
-                  },
-                  "target": {
-                    "type": "object",
-                    "description": "目标解析方式（可选）"
-                  },
-                  "leaseId": {
-                    "type": "string",
-                    "description": "建会话返回的租约（首发送必填）"
-                  },
-                  "generation": {
-                    "type": "integer",
-                    "description": "建会话返回的代次（首发送必填）"
+                    "properties": {
+                      "clientMessageId": {
+                        "type": "string",
+                        "description": "幂等键"
+                      },
+                      "text": {
+                        "type": "string",
+                        "description": "正文"
+                      },
+                      "instanceId": {
+                        "type": "string",
+                        "description": "实例（可选）"
+                      },
+                      "dshSessionId": {
+                        "type": "string",
+                        "description": "DSH 会话（可选）"
+                      },
+                      "workspaceId": {
+                        "type": "string",
+                        "description": "工作区（可选，缺会话时用于建会话）"
+                      },
+                      "replyTo": {
+                        "type": "string",
+                        "description": "回复某条消息（可选）"
+                      },
+                      "newSession": {
+                        "type": "object",
+                        "description": "从握手派生新会话（可选）"
+                      },
+                      "target": {
+                        "type": "object",
+                        "description": "目标解析方式（可选）"
+                      },
+                      "leaseId": {
+                        "type": "string",
+                        "description": "建会话返回的租约（首发送必填）"
+                      },
+                      "generation": {
+                        "type": "integer",
+                        "description": "建会话返回的代次（首发送必填）"
+                      }
+                    },
+                    "required": [
+                      "clientMessageId",
+                      "text"
+                    ],
+                    "not": {
+                      "anyOf": []
+                    }
                   }
-                },
-                "additionalProperties": false
+                ]
               }
             }
           }
@@ -2865,7 +2875,7 @@
     "/v2/session/events": {
       "get": {
         "operationId": "h_session_events",
-        "summary": "读 DSH 会话事件页（支持增量、过滤、投影、限额）",
+        "summary": "读 DSH 会话事件页（默认最近 50 条 / 64KB；传 maxBytes=0 取全量）",
         "tags": [
           "session"
         ],
@@ -3048,7 +3058,7 @@
             "name": "maxRecords",
             "in": "query",
             "required": false,
-            "description": "本次返回记录数上限 1–500，默认 200",
+            "description": "记录数上限，默认 50，最大 500",
             "schema": {
               "type": "integer"
             }
@@ -3057,7 +3067,7 @@
             "name": "maxBytes",
             "in": "query",
             "required": false,
-            "description": "本次返回 JSON 字节上限 1024–1048576，默认 262144",
+            "description": "字节上限，默认 65536；传 0 = 不限（拿全量）；其余 1024–1048576",
             "schema": {
               "type": "integer"
             }
@@ -3841,7 +3851,7 @@
     "/v2/selftest": {
       "post": {
         "operationId": "h_selftest",
-        "summary": "跑自检（默认五项，总预算 8 秒）",
+        "summary": "跑自检（默认六项：db/port/dsh/credential/ui/relayLoopback，总预算 8 秒）",
         "tags": [
           "selftest"
         ],
@@ -5614,7 +5624,7 @@
                 },
                 "example": {
                   "ok": true,
-                  "version": "2.1.0"
+                  "version": "2.1.15"
                 }
               }
             }
@@ -6416,6 +6426,192 @@
             }
           }
         ],
+        "security": [
+          {
+            "WbSession": []
+          }
+        ]
+      }
+    },
+    "/v2/maintenance/cleanup": {
+      "post": {
+        "operationId": "h_maintenance_cleanup",
+        "summary": "按 scope 清理旧日志/下载缓存/升级备份/旧版本（dryRun 只统计；oldVersions 结果含 runRootResolvedBy）",
+        "tags": [
+          "maintenanceCleanup"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功信封",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/CleanupData"
+                    },
+                    "traceId": {
+                      "type": "string"
+                    },
+                    "requestId": {
+                      "type": "string",
+                      "deprecated": true,
+                      "description": "已弃用：与 traceId 同值的兼容别名，请改用 traceId"
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                    "ok",
+                    "data",
+                    "traceId"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "INVALID_REQUEST / UNKNOWN_PARAMETER / INVALID_ROLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "CLIENT_AUTH_REQUIRED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "ACCESS_DENIED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "REQUEST_NOT_FOUND / ROUTE_NOT_FOUND",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "METHOD_NOT_ALLOWED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "CONFLICT / CLAIM_EXPIRED / IDEMPOTENCY_CONFLICT",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "LEGACY_ENDPOINT_RETIRED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "PAYLOAD_TOO_LARGE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "RATE_LIMITED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "INTERNAL_ERROR",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "UNAVAILABLE / PROMPT_UNAVAILABLE / CONTRACT_UNAVAILABLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "scopes": {
+                    "type": "array",
+                    "description": "logs|updates|upgradeBackups，缺省=前三项；legacyBackups、oldVersions 须显式传"
+                  },
+                  "logRetentionDays": {
+                    "type": "integer",
+                    "description": "日志保留天数 1–365，缺省 7"
+                  },
+                  "dryRun": {
+                    "type": "boolean",
+                    "description": "true 时只统计不删"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
         "security": [
           {
             "WbSession": []
@@ -7591,6 +7787,132 @@
           "owner"
         ]
       },
+      "CleanupData": {
+        "type": "object",
+        "properties": {
+          "scopes": {
+            "type": "object",
+            "properties": {
+              "logs": {
+                "$ref": "#/components/schemas/CleanupScopeResult"
+              },
+              "updates": {
+                "$ref": "#/components/schemas/CleanupScopeResult"
+              },
+              "upgradeBackups": {
+                "$ref": "#/components/schemas/CleanupScopeResult"
+              },
+              "legacyBackups": {
+                "$ref": "#/components/schemas/CleanupScopeResult"
+              },
+              "oldVersions": {
+                "$ref": "#/components/schemas/CleanupScopeResult"
+              }
+            },
+            "additionalProperties": false
+          },
+          "bytesFreedTotal": {
+            "type": "integer"
+          },
+          "dryRun": {
+            "type": "boolean"
+          },
+          "logRetentionDays": {
+            "type": "integer"
+          },
+          "legacyBackupDir": {
+            "type": "string"
+          },
+          "legacyNote": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "scopes",
+          "bytesFreedTotal",
+          "dryRun"
+        ]
+      },
+      "CleanupScopeResult": {
+        "type": "object",
+        "properties": {
+          "deleted": {
+            "type": "integer"
+          },
+          "bytesFreed": {
+            "type": "integer"
+          },
+          "skipped": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "path",
+                "reason"
+              ]
+            }
+          },
+          "removed": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "bytes": {
+                  "type": "integer"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "name",
+                "bytes"
+              ]
+            }
+          },
+          "kept": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "runRoot": {
+            "type": "string"
+          },
+          "runRootResolvedBy": {
+            "type": "string",
+            "enum": [
+              "version-dir-parent",
+              "wrapper-strip",
+              "explicit"
+            ],
+            "description": "候选运行根的来源：version-dir-parent=向上找到版本目录并取父级；wrapper-strip=剥掉内层 DSH看门狗 包装层后推出；explicit=调用方显式指定。与 runRoot 同一次计算产出。"
+          },
+          "note": {
+            "type": "string"
+          },
+          "pathHasWorkspaceName": {
+            "type": "boolean",
+            "description": "路径中是否出现 ScriptSpace/workspace 等目录名；仅用于排查，不表示该根不安全"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "deleted",
+          "bytesFreed"
+        ]
+      },
       "ConfigData": {
         "type": "object",
         "properties": {
@@ -7793,6 +8115,22 @@
             "items": {
               "type": "string"
             }
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "本页是否被截断（按条数/字节/上游任一原因）。true 时用 nextSinceSeq 继续翻页。"
+          },
+          "maxBytesUnlimited": {
+            "type": "boolean",
+            "description": "是否显式传了 maxBytes=0（不限字节，拿全量）"
+          },
+          "maxRecords": {
+            "type": "integer",
+            "description": "本次生效的记录数上限（默认 50）"
+          },
+          "maxBytes": {
+            "type": "integer",
+            "description": "本次生效的字节上限（默认 65536；0=不限）"
           }
         },
         "additionalProperties": false,
@@ -8941,7 +9279,9 @@
                 "type": [
                   "string",
                   "null"
-                ]
+                ],
+                "deprecated": true,
+                "description": "已弃用：与 dsh.webUrl 同值的兼容别名，请用 dsh.webUrl"
               }
             },
             "additionalProperties": false
@@ -9278,6 +9618,15 @@
           },
           "message": {
             "type": "string"
+          },
+          "spawn": {
+            "type": "string",
+            "enum": [
+              "breakaway",
+              "detached",
+              "plain"
+            ],
+            "description": "升级脚本的启动档位：breakaway=脱离 Job（最优）；detached=脱离控制台但仍在 Job；plain=不带 flags。同时体现在 message 的 spawn= 前缀里。"
           }
         },
         "additionalProperties": false,
