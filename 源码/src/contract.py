@@ -367,6 +367,22 @@ SCHEMAS = {
         "startedAt": _nullable_int(), "finishedAt": _nullable_int(),
         "rc": _nullable_int(), "message": _s("string"),
     }, ["state", "version"]),
+    # 2.1.5 / 一键清理：每个 scope 报 deleted/bytesFreed/skipped，失败逐项记 skipped 不整体失败
+    "CleanupScopeResult": _obj({
+        "deleted": _s("integer"), "bytesFreed": _s("integer"),
+        "skipped": _arr(_obj({"path": _s("string"), "reason": _s("string")},
+                             ["path", "reason"])),
+    }, ["deleted", "bytesFreed"]),
+    "CleanupData": _obj({
+        "scopes": _obj({"logs": _ref("CleanupScopeResult"),
+                        "updates": _ref("CleanupScopeResult"),
+                        "upgradeBackups": _ref("CleanupScopeResult")}),
+        "bytesFreedTotal": _s("integer"),
+        "dryRun": _s("boolean"),
+        "logRetentionDays": _s("integer"),
+        "legacyBackupDir": _s("string"),
+        "legacyNote": _s("string"),
+    }, ["scopes", "bytesFreedTotal", "dryRun"]),
     "Error": _obj({"code": _s("string"), "message": _s("string"),
                    "details": _s("object")}, ["code", "message"]),
 }

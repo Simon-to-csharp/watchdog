@@ -97,6 +97,13 @@ class UiApi:
         """GET /v2/prompts/<kind>：随包教材正文（免会话头，这里仍带头无害）。"""
         return self._call("GET", "/v2/prompts/%s" % kind, timeout=20)
 
+    def cleanup(self, dry_run: bool = False, scopes=None, log_retention_days: int = 7):
+        """POST /v2/maintenance/cleanup：清理旧日志/下载缓存/升级备份。"""
+        body = {"dryRun": bool(dry_run), "logRetentionDays": int(log_retention_days)}
+        if scopes:
+            body["scopes"] = list(scopes)
+        return self._call("POST", "/v2/maintenance/cleanup", body, timeout=60)
+
     def update_check(self):
         """GET /v2/update/check：只读检查（不下载）。"""
         return self._call("GET", "/v2/update/check", timeout=30)

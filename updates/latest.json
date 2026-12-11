@@ -1,8 +1,8 @@
 {
-  "version": "2.1.4",
-  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.4/DSH-Watchdog_V2.1.4.zip",
-  "sha256": "3bd2f1bb3e5867a3dff7361a4556b6fbbf9738d8aaf8736bb419cb03a25d18c9",
-  "size": 32126071,
-  "notes": "使用说明补：连不上 GitHub 时怎么办（开代理/镜像兜底/手动下载），下载失败的三种现象怎么判。",
+  "version": "2.1.5",
+  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.5/DSH-Watchdog_V2.1.5.zip",
+  "sha256": "4785a8927f0460ebdd82389b7d14086f1d5557793b58845a58e24ea410698b30",
+  "size": 31978243,
+  "notes": "新增一键清理：7 天前日志 / 下载缓存 / 升级备份，数据库不动；升级备份改到数据目录。",
   "minVersion": "2.0.12"
 }

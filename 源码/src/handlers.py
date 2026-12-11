@@ -441,6 +441,7 @@ def _collect_handlers():
     table["h_update_download"] = handlers_v210.h_update_download
     table["h_update_install"] = handlers_v210.h_update_install
     table["h_update_status"] = handlers_v210.h_update_status
+    table["h_maintenance_cleanup"] = handlers_v210.h_maintenance_cleanup
     table.update(handlers_v210.HANDLERS)
     return table
 

@@ -33,6 +33,8 @@ CAPABILITIES = {
     "defaultRestore": True,      # 建会话后恢复 DSH 默认模型
     "traceId": True,             # 信封顶层 traceId
     "docsUrl": True,             # /status.data.docsUrl 与 410 details.docs
+    # 2.1.5 新增
+    "maintenanceCleanup": True,  # POST /v2/maintenance/cleanup（一键清理）
 }
 
 # 多实例尚未实现（2.0.7 单实例），显式写 False，避免调用方误判

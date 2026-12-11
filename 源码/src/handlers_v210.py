@@ -253,6 +253,18 @@ def h_update_status(ctx, params, query, body):
     return 200, ui.status()
 
 
+# ---------------------------------------------------------------- 2.1.5 一键清理
+
+def h_maintenance_cleanup(ctx, params, query, body):
+    """POST /v2/maintenance/cleanup：清理旧日志 / 下载缓存 / 升级备份（2.1.5）。
+
+    安全边界写在 maintenance.py 里：数据库、auth.json、owner.key、runtime.json 一律不碰；
+    当天正在写的日志不删；失败逐项进 skipped，不整体失败。
+    """
+    from . import maintenance
+    return 200, maintenance.cleanup(body)
+
+
 # ---------------------------------------------------------------- 2.8 长轮询
 
 WAIT_DEFAULT_SEC = 60

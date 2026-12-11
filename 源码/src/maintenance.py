@@ -1,0 +1,289 @@
+# -*- coding: utf-8 -*-
+"""一键清理（2.1.5）。
+
+管什么：按 scope 清理数据目录里的**可重建**内容——旧日志、下载缓存、升级备份；
+        支持 dryRun 只统计、失败不整体失败（逐项 skipped）。
+不管什么：**绝不碰数据库、auth.json、owner.key、runtime.json**；不删数据目录本身；
+          不删日志目录里当天正在写的那个文件；不搬动历史备份（只报告 legacyBackupDir）。
+
+路径一律相对 `paths.data_dir()` 推导，不写死盘符；换机器/换数据目录都能用。
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import time
+
+from . import errors, logx, paths
+
+SCOPES = ("logs", "updates", "upgradeBackups")
+DEFAULT_LOG_RETENTION_DAYS = 7
+MIN_LOG_RETENTION_DAYS = 1
+MAX_LOG_RETENTION_DAYS = 365
+
+# 数据目录里**永远不许删**的东西（防御性白名单，即使有人传了怪参数）
+PROTECTED_NAMES = ("watchdog.db", "watchdog.db-wal", "watchdog.db-shm",
+                   "auth.json", "owner.key", "runtime.json")
+
+LOG_NAME_RE = re.compile(r"^watchdog-(\d{4})-(\d{2})-(\d{2})\.log$")
+
+
+def _q(name: str) -> str:
+    return os.path.join(paths.data_dir(), name)
+
+
+def logs_dir() -> str:
+    return _q("logs")
+
+
+def updates_dir() -> str:
+    return _q("updates")
+
+
+def upgrade_backups_dir() -> str:
+    """新的升级备份根：<dataDir>/upgrade-backups/。"""
+    return _q("upgrade-backups")
+
+
+def legacy_backup_dir() -> str:
+    """旧的备份根：软件根（exe 的上一级）/升级备份/。
+
+    升级脚本与 exe 同级时，脚本目录 = exe 目录；旧版脚本把备份放在 `-scriptDir/升级备份`，
+    而 scriptDir 在开发机上是软件根（工具目录），所以这里取 exe_dir 的上一级做探测，
+    同时也会命中 exe 同级的 `升级备份`。两处都查，找到哪个报哪个。
+    """
+    # 旧备份可能出现在三个位置，逐级向上找：
+    #   1) exe 同级（便携版把脚本放 exe 旁的常见布局）
+    #   2) exe 上一级（开发机：脚本在 015-DSH看门狗\ 根、exe 在 运行\ 或 源码\）
+    #   3) 再上一级（源码态：exe_dir = 源码\，旧备份在 015-DSH看门狗\ 即上两级）
+    exe_dir = paths.exe_dir()
+    candidates = [
+        os.path.join(exe_dir, "升级备份"),
+        os.path.join(os.path.dirname(exe_dir), "升级备份"),
+        os.path.join(os.path.dirname(os.path.dirname(exe_dir)), "升级备份"),
+    ]
+    for path in candidates:
+        try:
+            if os.path.isdir(path):
+                return path
+        except OSError:
+            continue
+    return ""
+
+
+def _entry(name: str, size: int) -> dict:
+    return {"path": name, "bytes": int(size)}
+
+
+def _is_protected(path: str) -> bool:
+    base = os.path.basename(path)
+    return base in PROTECTED_NAMES
+
+
+def _today_str() -> str:
+    return time.strftime("%Y-%m-%d", time.localtime())
+
+
+def _log_is_current(path: str) -> bool:
+    """当天正在写的日志：文件名日期 == 今天，或 mtime 在最近 24 小时内。
+
+    双保险：改系统时间、跨零点、日志刚轮转都可能让单一判据失灵。
+    """
+    name = os.path.basename(path)
+    m = LOG_NAME_RE.match(name)
+    if m and ("%s-%s-%s" % (m.group(1), m.group(2), m.group(3))) == _today_str():
+        return True
+    try:
+        return (time.time() - os.path.getmtime(path)) < 24 * 3600
+    except OSError:
+        return True          # 拿不到 mtime 就当它是当前的，宁可少删
+
+
+def _scan_logs(days: int) -> tuple:
+    """返回 (待删列表, 跳过列表)。按文件名日期 + mtime 双重判断。"""
+    root = logs_dir()
+    doomed, skipped = [], []
+    if not os.path.isdir(root):
+        return doomed, skipped
+    cutoff = time.time() - days * 86400
+    try:
+        names = sorted(os.listdir(root))
+    except OSError as exc:
+        return [], [{"path": "(logs)", "reason": "listdir:%s" % type(exc).__name__}]
+    for name in names:
+        full = os.path.join(root, name)
+        if not os.path.isfile(full):
+            continue
+        if not name.lower().endswith(".log"):
+            continue
+        if _is_protected(full):
+            skipped.append({"path": name, "reason": "protected"})
+            continue
+        if _log_is_current(full):
+            skipped.append({"path": name, "reason": "current_log"})
+            continue
+        try:
+            mtime = os.path.getmtime(full)
+            size = os.path.getsize(full)
+        except OSError as exc:
+            skipped.append({"path": name, "reason": type(exc).__name__})
+            continue
+        if mtime >= cutoff:
+            skipped.append({"path": name, "reason": "within_retention"})
+            continue
+        doomed.append((full, name, size))
+    return doomed, skipped
+
+
+def _scan_flat(root: str) -> tuple:
+    """扫描一个目录下的所有文件与子目录（清空用）。返回 (待删路径, 跳过)。"""
+    doomed, skipped = [], []
+    if not os.path.isdir(root):
+        return doomed, skipped
+    try:
+        names = sorted(os.listdir(root))
+    except OSError as exc:
+        return [], [{"path": "(root)", "reason": "listdir:%s" % type(exc).__name__}]
+    for name in names:
+        full = os.path.join(root, name)
+        if _is_protected(full):
+            skipped.append({"path": name, "reason": "protected"})
+            continue
+        try:
+            if os.path.islink(full):
+                # 不跨链接：符号链接只删链接本身，不跟进去
+                doomed.append((full, name, 0, "link"))
+                continue
+            if os.path.isdir(full):
+                size = _tree_size(full)
+                doomed.append((full, name, size, "dir"))
+            else:
+                doomed.append((full, name, os.path.getsize(full), "file"))
+        except OSError as exc:
+            skipped.append({"path": name, "reason": type(exc).__name__})
+    return doomed, skipped
+
+
+def _tree_size(root: str) -> int:
+    total = 0
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for fn in filenames:
+            try:
+                total += os.path.getsize(os.path.join(dirpath, fn))
+            except OSError:
+                continue
+    return total
+
+
+def _remove(path: str, kind: str) -> None:
+    """删除单个条目。目录用 rmtree，文件用 remove，链接只删链接。"""
+    import shutil
+    if kind == "dir":
+        shutil.rmtree(path)
+        return
+    os.remove(path)
+
+
+def _run_scope(scope: str, days: int, dry_run: bool) -> dict:
+    """执行一个 scope，返回 {deleted, bytesFreed, skipped, items?}。"""
+    deleted = 0
+    bytes_freed = 0
+    skipped = []
+
+    if scope == "logs":
+        doomed, skipped = _scan_logs(days)
+        for full, name, size in doomed:
+            if dry_run:
+                deleted += 1
+                bytes_freed += size
+                continue
+            try:
+                os.remove(full)
+                deleted += 1
+                bytes_freed += size
+            except OSError as exc:
+                skipped.append({"path": name, "reason": type(exc).__name__})
+        return {"deleted": deleted, "bytesFreed": bytes_freed, "skipped": skipped}
+
+    root = updates_dir() if scope == "updates" else upgrade_backups_dir()
+    doomed, skipped = _scan_flat(root)
+    for full, name, size, kind in doomed:
+        if dry_run:
+            deleted += 1
+            bytes_freed += size
+            continue
+        try:
+            _remove(full, kind)
+            deleted += 1
+            bytes_freed += size
+        except OSError as exc:
+            # 占用/权限：记进 skipped，不让整体失败
+            skipped.append({"path": name, "reason": type(exc).__name__})
+    return {"deleted": deleted, "bytesFreed": bytes_freed, "skipped": skipped}
+
+
+def parse_body(body) -> dict:
+    """校验请求体。scopes 缺省=全部；logRetentionDays 缺省 7，范围 1–365。"""
+    body = body if isinstance(body, dict) else {}
+    raw_scopes = body.get("scopes")
+    if raw_scopes is None:
+        scopes = list(SCOPES)
+    else:
+        if not isinstance(raw_scopes, list) or not raw_scopes:
+            raise errors.invalid("scopes 必须是非空数组", allowed=list(SCOPES))
+        scopes = []
+        for item in raw_scopes:
+            if not isinstance(item, str) or item not in SCOPES:
+                raise errors.invalid("scopes 只接受 logs, updates, upgradeBackups",
+                                     field="scopes", got=str(item)[:40],
+                                     allowed=list(SCOPES))
+            if item not in scopes:
+                scopes.append(item)
+
+    raw_days = body.get("logRetentionDays", DEFAULT_LOG_RETENTION_DAYS)
+    try:
+        days = int(raw_days)
+    except (TypeError, ValueError):
+        raise errors.invalid("logRetentionDays 必须是整数", field="logRetentionDays",
+                             min=MIN_LOG_RETENTION_DAYS, max=MAX_LOG_RETENTION_DAYS)
+    if days < MIN_LOG_RETENTION_DAYS or days > MAX_LOG_RETENTION_DAYS:
+        raise errors.invalid("logRetentionDays 必须在 %d..%d 之间"
+                             % (MIN_LOG_RETENTION_DAYS, MAX_LOG_RETENTION_DAYS),
+                             field="logRetentionDays",
+                             min=MIN_LOG_RETENTION_DAYS, max=MAX_LOG_RETENTION_DAYS)
+
+    dry_run = body.get("dryRun", False)
+    if not isinstance(dry_run, bool):
+        raise errors.invalid("dryRun 必须是布尔", field="dryRun")
+    return {"scopes": scopes, "logRetentionDays": days, "dryRun": dry_run}
+
+
+def cleanup(body) -> dict:
+    """POST /v2/maintenance/cleanup 的实现。"""
+    opts = parse_body(body)
+    result = {"scopes": {}, "bytesFreedTotal": 0, "dryRun": opts["dryRun"],
+              "logRetentionDays": opts["logRetentionDays"]}
+    for scope in opts["scopes"]:
+        try:
+            out = _run_scope(scope, opts["logRetentionDays"], opts["dryRun"])
+        except Exception as exc:  # noqa: BLE001 单个 scope 炸掉不能拖垮其余
+            out = {"deleted": 0, "bytesFreed": 0,
+                   "skipped": [{"path": "(scope)", "reason": type(exc).__name__}]}
+        result["scopes"][scope] = out
+        result["bytesFreedTotal"] += int(out.get("bytesFreed") or 0)
+
+    legacy = legacy_backup_dir()
+    if legacy:
+        # 只报告，不自动搬：搬不搬由用户决定
+        result["legacyBackupDir"] = legacy
+        result["legacyNote"] = ("发现旧备份目录，未自动迁移。如需收进数据目录，"
+                                "请手工移动，或用升级脚本的备份路径（新备份已落 "
+                                "<dataDir>/upgrade-backups）。")
+
+    if not opts["dryRun"]:
+        logx.log("maintenance.cleanup", "一键清理完成",
+                 scopes=",".join(opts["scopes"]),
+                 bytesFreed=result["bytesFreedTotal"],
+                 days=opts["logRetentionDays"])
+    return result

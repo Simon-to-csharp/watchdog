@@ -225,6 +225,17 @@ ROUTE_SPECS = [
          q=[["timeoutSec", "integer", "等待秒数 1–600，默认 60"]],
          resp=["request", "evidence", "coverage", "waitedMs", "timedOut"]),
 
+    # ---------------- 2.1.5 新增 ----------------
+    # 一键清理：只动可重建内容（旧日志/下载缓存/升级备份），数据库与凭据一律不碰。
+    dict(m="POST", t="/v2/maintenance/cleanup", h="h_maintenance_cleanup", auth="session",
+         cap="maintenanceCleanup", data="CleanupData",
+         sum="按 scope 清理旧日志/下载缓存/升级备份（dryRun 只统计）",
+         body=[["scopes", "array", "logs|updates|upgradeBackups，缺省=全部"],
+               ["logRetentionDays", "integer", "日志保留天数 1–365，缺省 7"],
+               ["dryRun", "boolean", "true 时只统计不删"]],
+         resp=["scopes", "bytesFreedTotal", "dryRun", "logRetentionDays",
+               "legacyBackupDir", "legacyNote"]),
+
     # ---------------- 2.1.0 新增 ----------------
     # 只读检查：不收参数（多传即 400），不下载、不安装。安装入口只在原生 UI，无远程路由。
     dict(m="GET", t="/v2/update/check", h="h_update_check", auth="session", cap="updateCheck",

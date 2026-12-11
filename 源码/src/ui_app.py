@@ -137,6 +137,8 @@ class Window:
         self._busy_update = False
         self._update_data: dict = {}
         self._update_pkg: dict = {}
+        # 一键清理（2.1.5）
+        self._busy_cleanup = False
         # 会话角色面板（2.0.8）：目录缓存 + 标签表 + 加载代次（过期响应丢弃）
         self._catalog: dict | None = None
         self._catalog_gen = 0
@@ -365,6 +367,22 @@ class Window:
         self.w["copy_src"].pack(fill="x", pady=(0, 2))
         self.w["copy_hint"] = tk.Label(cp, text="", font=FONT_SM, fg="#555", anchor="w")
         self.w["copy_hint"].pack(fill="x", pady=(4, 0))
+
+        # 6.5) 数据与清理（2.1.5）：一键清理旧日志 / 下载缓存 / 升级备份
+        mc = self._sec(body, "数据与清理")
+        self.w["data_note"] = tk.Label(
+            mc, text="清理只动可重建内容；数据库、登录凭据、runtime.json 一律不碰。",
+            font=FONT_SM, fg="#555", anchor="w", justify="left")
+        self.w["data_note"].pack(fill="x")
+        mrow = tk.Frame(mc)
+        mrow.pack(fill="x", pady=(4, 0))
+        cb = ttk.Button(mrow, text="清理", width=10, command=self.do_cleanup)
+        cb.pack(side="left")
+        self.w["cleanup_btn"] = cb
+        self.w["cleanup_hint"] = tk.Label(mrow, text="", font=FONT_SM, fg="#555", anchor="w")
+        self.w["cleanup_hint"].pack(side="left", padx=8)
+        # 兼容旧键名（自检与历史代码可能引用 data_cleanup）
+        self.w["data_cleanup"] = cb
 
         # 6) 手动投递（不显示历史，避免变成聊天区）
         sd = self._sec(body, "手动投递一条输入")
@@ -722,6 +740,12 @@ class Window:
                     self._on_update_download(action, payload)
                 elif action in ("update_ins_ok", "update_ins_err"):
                     self._on_update_install(action, payload)
+                elif action == "cleanup_preview":
+                    self._on_cleanup_preview(payload)
+                elif action == "cleanup_done":
+                    self._on_cleanup_done(payload)
+                elif action == "cleanup_err":
+                    self._on_cleanup_err(payload)
         except queue.Empty:
             pass
         try:
@@ -1202,6 +1226,97 @@ class Window:
                  source=(payload or {}).get("source"),
                  sections=len((payload or {}).get("sections") or []))
 
+    # ---------- 一键清理（2.1.5） ----------
+
+    def _fmt_mb(self, n) -> str:
+        try:
+            return "%.2f MB" % (float(n) / 1048576.0)
+        except (TypeError, ValueError):
+            return "0 MB"
+
+    def do_cleanup(self) -> None:
+        """先 dryRun 取数，弹二次确认，确认后才真删。"""
+        if self._busy_cleanup:
+            return
+        self._busy_cleanup = True
+        self.w["cleanup_btn"].configure(state="disabled")
+        self.w["cleanup_hint"].configure(text="正在统计…", fg="#333")
+
+        def work():
+            try:
+                preview = self.api.cleanup(dry_run=True) or {}
+                self.actions.put(("cleanup_preview", preview))
+            except UiApiError as exc:
+                self.actions.put(("cleanup_err", exc))
+
+        threading.Thread(target=work, name="cleanup-preview", daemon=True).start()
+
+    def _on_cleanup_preview(self, payload) -> None:
+        data = payload or {}
+        scopes = data.get("scopes") or {}
+        total = int(data.get("bytesFreedTotal") or 0)
+        parts = []
+        for key, label in (("logs", "旧日志"), ("updates", "下载缓存"),
+                           ("upgradeBackups", "升级备份")):
+            item = scopes.get(key) or {}
+            if int(item.get("deleted") or 0) or int(item.get("bytesFreed") or 0):
+                parts.append("%s %d 个 / %s" % (label, int(item.get("deleted") or 0),
+                                                self._fmt_mb(item.get("bytesFreed") or 0)))
+        if not parts:
+            self._busy_cleanup = False
+            self.w["cleanup_btn"].configure(state="normal")
+            self.w["cleanup_hint"].configure(text="没有可清理的内容", fg="#555")
+            return
+
+        detail = "\n".join("  · " + p for p in parts)
+        ask = ("将删除以下内容（数据库与凭据不动）：\n\n%s\n\n合计约 %s。\n\n继续清理？"
+               % (detail, self._fmt_mb(total)))
+        legacy = data.get("legacyBackupDir") or ""
+        if legacy:
+            ask = ask.replace("\n\n继续清理？",
+                              "\n\n注意：%s 是旧备份目录，本按钮不管它（需手工处理）。\n\n继续清理？"
+                              % legacy)
+        ok = messagebox.askyesno("确认清理", ask, parent=self.root)
+        if not ok:
+            self._busy_cleanup = False
+            self.w["cleanup_btn"].configure(state="normal")
+            self.w["cleanup_hint"].configure(text="已取消，未删除任何内容", fg="#b06000")
+            return
+        self.w["cleanup_hint"].configure(text="正在清理…", fg="#333")
+
+        def work():
+            try:
+                out = self.api.cleanup(dry_run=False) or {}
+                self.actions.put(("cleanup_done", out))
+            except UiApiError as exc:
+                self.actions.put(("cleanup_err", exc))
+
+        threading.Thread(target=work, name="cleanup-run", daemon=True).start()
+
+    def _on_cleanup_done(self, payload) -> None:
+        self._busy_cleanup = False
+        self.w["cleanup_btn"].configure(state="normal")
+        data = payload or {}
+        total = int(data.get("bytesFreedTotal") or 0)
+        deleted = 0
+        skipped = 0
+        for item in (data.get("scopes") or {}).values():
+            deleted += int(item.get("deleted") or 0)
+            skipped += len(item.get("skipped") or [])
+        msg = "已释放 %s（删除 %d 个文件）" % (self._fmt_mb(total), deleted)
+        if skipped:
+            msg += "；%d 项跳过" % skipped
+        self.w["cleanup_hint"].configure(text=msg, fg="#0a6b2d")
+        logx.log("ui.cleanup", "一键清理完成", bytes=total, deleted=deleted, skipped=skipped)
+
+    def _on_cleanup_err(self, payload) -> None:
+        self._busy_cleanup = False
+        self.w["cleanup_btn"].configure(state="normal")
+        code = getattr(payload, "code", "UI_ERROR")
+        message = getattr(payload, "message", "") or ""
+        self.w["cleanup_hint"].configure(text="清理失败：%s — %s" % (code, message), fg="#b00020")
+        logx.log("ui.cleanup", "清理失败", code=code)
+
     def do_send(self) -> None:
         if self._busy:
             return
@@ -1254,6 +1369,8 @@ REQUIRED_WIDGETS = ("_canvas", "title", "conn_label", "conn_entry", "conn_btn", 
                     # 2.1.0 更新区（版本号旁「检查更新」+ 下载/更新/状态）
                     "update_btn", "update_label", "update_download", "update_install",
                     "update_hint",
+                    # 2.1.5 数据与清理
+                    "cleanup_btn", "cleanup_hint", "data_note",
                     "send_text", "send_btn", "send_result", "foot",
                     "role_sum_thinking", "role_sum_coding", "roles_toggle", "roles_hint",
                     "role_provider_thinking", "role_model_thinking", "role_effort_thinking",
@@ -1448,6 +1565,57 @@ def selftest(win: Window, shot_path: str | None = None) -> int:
         win._busy_update = False
         try:
             win._update_state("未检查", "")
+        except Exception:  # noqa: BLE001
+            pass
+    # 2.1.5 一键清理按钮（D 项：自检必须断言它存在且可用）
+    cb = win.w.get("cleanup_btn")
+    if cb is None:
+        problems.append("缺控件: cleanup_btn")
+    else:
+        try:
+            if str(cb.cget("text")) != "清理":
+                problems.append("清理按钮文案不对：%r（应为 '清理'）" % str(cb.cget("text")))
+            if str(cb.cget("state")) not in ("normal", "disabled"):
+                problems.append("清理按钮状态异常：%r" % str(cb.cget("state")))
+        except Exception as e:  # noqa: BLE001
+            problems.append("清理按钮读不到文案/状态: %s" % e)
+    # dryRun 预览必须只统计不删（用替身替换 api.cleanup，避免动真数据）
+    real_cleanup = win.api.cleanup
+    calls = []
+
+    def _fake_cleanup(dry_run=False, scopes=None, log_retention_days=7):
+        calls.append(bool(dry_run))
+        if dry_run:
+            return {"scopes": {"logs": {"deleted": 0, "bytesFreed": 0, "skipped": []},
+                               "updates": {"deleted": 0, "bytesFreed": 0, "skipped": []},
+                               "upgradeBackups": {"deleted": 0, "bytesFreed": 0, "skipped": []}},
+                    "bytesFreedTotal": 0, "dryRun": True}
+        raise UiApiError("INTERNAL_ERROR", "替身不执行真删")
+
+    try:
+        win.api.cleanup = _fake_cleanup
+        win.do_cleanup()
+        deadline = time.time() + 15
+        while time.time() < deadline and win._busy_cleanup:
+            win.root.update()
+            time.sleep(0.05)
+        win.root.update()
+        if not calls:
+            problems.append("清理按钮没有触发 dryRun 预览请求")
+        elif not calls[0]:
+            problems.append("清理按钮第一次请求不是 dryRun=true（可能直接删了）")
+        hint = str(win.w["cleanup_hint"].cget("text"))
+        if "清理失败" in hint or "INTERNAL_ERROR" in hint:
+            problems.append("无内容可清理时误报失败：%r" % hint)
+        if str(win.w["cleanup_btn"].cget("state")) != "normal":
+            problems.append("清理结束后按钮未恢复可点")
+    except Exception as e:  # noqa: BLE001
+        problems.append("清理预览断言抛异常: %s" % e)
+    finally:
+        win.api.cleanup = real_cleanup
+        win._busy_cleanup = False
+        try:
+            win.w["cleanup_btn"].configure(state="normal")
         except Exception:  # noqa: BLE001
             pass
     if not win.w["conn_label"].cget("text"):

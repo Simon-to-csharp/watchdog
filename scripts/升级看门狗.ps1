@@ -228,7 +228,10 @@ if ($DryRun) {
 }
 
 # 1. 备份
-$backupRoot = Join-Path $scriptDir ("升级备份\" + $rt.version + "-to-" + $newVersion + "-" + $stamp)
+# 2.1.5：升级备份收进数据目录（<dataDir>\upgrade-backups\），这样"一键清理"能管到它。
+# 用脚本里已经探测好的 $dataDir，不写死任何盘符；$dataDir 在前置检查里由
+# -DataDir / DSH_WATCHDOG_DATA / 便携标记 解析出来，并已用旧 exe 位置复核过。
+$backupRoot = Join-Path $dataDir ("upgrade-backups\" + $rt.version + "-to-" + $newVersion + "-" + $stamp)
 New-Item -ItemType Directory -Path $backupRoot -Force | Out-Null
 foreach ($f in @("watchdog.db", "watchdog.db-wal", "watchdog.db-shm", "auth.json", "owner.key", "runtime.json")) {
     $src = Join-Path $dataDir $f
