@@ -26,6 +26,13 @@ from . import errors, logx, paths
 # 缺文件或摘要不匹配一律拒绝安装——这比"猜一个能跑就行"重要。
 TRUST_FILE = "trusted_updater.json"
 
+# 2.1.12：CREATE_BREAKAWAY_FROM_JOB 让子进程跳出父进程的 Job（父进程退出不再连坐）；
+#         DETACHED_PROCESS 让它不挂在本进程的控制台上。
+#         两者都是 Windows 专有常量，非 Windows 上取 0（本工具只在 Windows 跑）。
+_DETACHED_FLAGS = 0
+if os.name == "nt":
+    _DETACHED_FLAGS = 0x01000000 | 0x00000008   # CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS
+
 _state = {"state": "idle", "version": "", "path": "", "startedAt": None,
           "finishedAt": None, "rc": None, "message": ""}
 _guard = threading.Lock()
@@ -120,9 +127,15 @@ def install(zip_path: str, version: str) -> dict:
                        "rc": None, "message": ""})
     logx.log("update.install", "启动升级脚本", version=version, zip=zip_path)
     try:
+        # 2.1.12：**必须让升级脚本脱离本进程的 Job 对象**。
+        # 不脱离时，app 退出（升级脚本会先要求停掉 app）会把子进程一起杀掉——
+        # 脚本正卡在 ExtractToDirectory（30MB，最慢的一步）就被连带终止，
+        # 于是日志停在"已备份"、既无异常也无回滚，用户被停了机却什么都没发生。
+        # 这是 2.1.10→2.1.11 那次"静默死亡"的真实原因。
         _proc = subprocess.Popen(argv, cwd=paths.exe_dir(),
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                 close_fds=True)
+                                 close_fds=True,
+                                 creationflags=_DETACHED_FLAGS)
     except OSError as exc:
         with _guard:
             _state.update({"state": "failed", "finishedAt": int(time.time() * 1000),

@@ -1,8 +1,8 @@
 {
-  "version": "2.1.11",
-  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.11/DSH-Watchdog_V2.1.11.zip",
-  "sha256": "6dbdb579b9cc52050158ca20a4bbb85c08e3349dc9ea37ebb9a76dd6ce19cbd2",
-  "size": 31997909,
-  "notes": "修工作区护栏误杀：不再因路径里出现 workspace 字样就拒绝；改按结构判定（根内≥2个非产品项目才拒），并给 pathHasWorkspaceName 只读提示。",
+  "version": "2.1.12",
+  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.12/DSH-Watchdog_V2.1.12.zip",
+  "sha256": "c29fd1f463d7940dcc16eb440fe185b2897ca203a4b4e8feac9db8e9fbf37082",
+  "size": 32000163,
+  "notes": "升级脚本可靠性：全程面包屑日志与终态记录、独立进程启动避免连带终止、停机后解压失败自动回滚启动旧版本。",
   "minVersion": "2.0.12"
 }

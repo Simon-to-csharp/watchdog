@@ -54,10 +54,16 @@ function Log([string]$msg) {
     try { Add-Content -Path $logPath -Value $line -Encoding UTF8 } catch { }
 }
 
+# 2.1.12：Fail 不再直接 exit（在 try 里 exit 会被 catch 抓住、导致终态行为 rc=0 说谎）。
+# 改成抛一个带标记的业务异常，由最外层 catch 统一 exit 1。
+class UpgradeFailure : System.Exception {
+    UpgradeFailure([string]$m) : base($m) { }
+}
+
 function Fail([string]$msg) {
     Log "失败：$msg"
     Log "日志：$logPath"
-    exit 1
+    throw [UpgradeFailure]::new($msg)
 }
 
 function Read-Runtime {
@@ -93,7 +99,15 @@ function Find-CurrentExe {
     $alive = Get-Process -Name "DSH看门狗" -ErrorAction SilentlyContinue |
         Where-Object { $_.Path -and $_.Path -like "*DSH看门狗*.exe" } |
         Sort-Object StartTime -Descending
-    foreach ($p in $alive) { if (Test-Path $p.Path) { return $p.Path } }
+    # 2.1.12：Get-Process 的 Path 可能是相对路径（进程用相对路径启动时会给 "…\.\DSH看门狗.exe"），
+    # 直接交给 Resolve-RunRoot 会把版本目录误当成根。这里统一规范成绝对路径。
+    foreach ($p in $alive) {
+        if (-not $p.Path) { continue }
+        try {
+            $abs = [System.IO.Path]::GetFullPath($p.Path)
+        } catch { continue }
+        if (Test-Path -LiteralPath $abs) { return $abs }
+    }
     # 2) 退回到目录扫描（在脚本目录下找 2 层）
     $roots = @($scriptDir, (Join-Path $scriptDir "看门狗2.0"))
     foreach ($r in $roots) {
@@ -464,7 +478,59 @@ function Format-MB([double]$bytes) {
     return ("{0:N1} MB" -f ($bytes / 1MB))
 }
 
+# ---------------------------------------------------------------- 2.1.12 阶段面包屑与终态保证
+#
+# 为什么加：2.1.10→2.1.11 那次，日志停在"已备份数据目录到…"就没有下文了——
+# 没有"失败："行（说明没走 Fail）、没有"已解压到"、目标目录没创建、旧版本也没起来。
+# 原因不是脚本逻辑写错，而是**脚本进程被连带杀掉**：app 退出时把它 Popen 出来的
+# powershell 一起带走了（同一 Windows Job）。脚本正卡在最慢的解压阶段被杀，
+# 所以连 catch 都没机会跑，日志自然没有终态。
+#
+# 本版同时做两件事：
+#   B（在 update_install.py 一侧）：用 CREATE_BREAKAWAY_FROM_JOB 脱离 Job，从根上避免被连带杀；
+#   A（本文件）：加阶段面包屑 + try/catch/finally，**即使将来又出了别的意外**，
+#                日志也一定会有终态行，能看出卡在哪一步。
+
+$script:Phase = 0
+$script:PhaseName = ""
+$script:StageFailed = $false
+$script:FailureMessage = ""
+
+function Enter-Phase([int]$n, [string]$name) {
+    $script:Phase = $n
+    $script:PhaseName = $name
+    Log ("[{0}/8] {1}" -f $n, $name)
+}
+
+function Log-Exception([System.Management.Automation.ErrorRecord]$err) {
+    if ($null -eq $err) { return }
+    $ex = $err.Exception
+    $type = if ($ex) { $ex.GetType().Name } else { "Unknown" }
+    $msg = if ($ex) { $ex.Message } else { "(无消息)" }
+    Log ("异常：{0}: {1}" -f $type, $msg)
+    # 堆栈写日志（异常发生在哪一行，能直接看出来）
+    try {
+        if ($ex -and $ex.StackTrace) {
+            foreach ($line in ($ex.StackTrace -split "`r?`n")) {
+                if (-not [string]::IsNullOrWhiteSpace($line)) { Log ("  栈: " + $line.Trim()) }
+            }
+        }
+    } catch { }
+    try {
+        if ($err.ScriptStackTrace) {
+            foreach ($line in ($err.ScriptStackTrace -split "`r?`n")) {
+                if (-not [string]::IsNullOrWhiteSpace($line)) { Log ("  脚本栈: " + $line.Trim()) }
+            }
+        }
+    } catch { }
+}
+
 Log "==== 看门狗升级 $stamp ===="
+$script:ExitCode = 0
+Log ("进程：pid=" + $PID + "；父进程已退出也不影响本脚本（2.1.12 已脱离 Job）")
+Enter-Phase 1 "校验新包"
+
+try {
 Log "脚本目录：$scriptDir"
 
 # 0. 前置检查
@@ -624,6 +690,7 @@ if ($DryRun) {
 }
 
 # 2. 请求优雅停机并等待进程退出
+Enter-Phase 2 "停机（请求优雅退出并等进程退出）"
 $ownerKey = (Get-Content (Join-Path $dataDir "owner.key") -Raw).Trim()
 $headers = @{ "X-Wb-Session-Id" = "wb-upgrade-script"; "X-Watchdog-Owner" = $ownerKey }
 $oldExe = Find-CurrentExe
@@ -655,7 +722,9 @@ if ($null -ne $still) {
 }
 Log "旧实例已停止（已确认进程退出）"
 
+Enter-Phase 3 "等待旧实例退出（已确认）"
 # 3. 一致性快照（2.1.7 / M-004：必须在**确认进程退出之后**取）
+Enter-Phase 4 "备份数据目录（停机后一致性快照）"
 # 顺序改为：校验新包 → 请求优雅停机 → 等进程真退出 → 备份 → 解压 → 启动 → 校验。
 # 之前是先复制再停机，WAL 模式下 db 与 -wal 可能在两次复制之间变化，拿到的不是一致快照。
 $backupRoot = Join-Path $dataDir ("upgrade-backups\" + $rt.version + "-to-" + $newVersion + "-" + $stamp)
@@ -671,6 +740,7 @@ Log "已备份数据目录到：$backupRoot（停机后取的一致性快照）"
 $startArgs = @("--port", "$($rt.port)", "--data-dir", $dataDir)
 
 # 4. 解压新版
+Enter-Phase 5 "解压新版本"
 if (Test-Path $dest) {
     Log "目标目录已存在，先移到 .old-$stamp"
     Move-Item $dest (Join-Path $runDir ("DSH看门狗_V" + $newVersion + ".old-" + $stamp)) -Force
@@ -697,6 +767,7 @@ if (-not (Test-Path $newExe)) {
 }
 
 # 5. 启动
+Enter-Phase 6 "启动新版本"
 try {
     Start-Process -FilePath $newExe -ArgumentList $startArgs -WorkingDirectory $dest | Out-Null
     Log "已启动新版本（端口 $($rt.port)，数据目录 $dataDir）"
@@ -707,6 +778,7 @@ try {
 }
 
 # 6. 校验
+Enter-Phase 7 "校验新实例（版本 / schema / DSH）"
 $probePort = $rt.port
 $data = Wait-Port $probePort $ReadyTimeoutSec
 if ($null -eq $data) {
@@ -754,6 +826,7 @@ if (-not $okDsh) {
 }
 
 # 7. 裁剪旧版本目录（2.1.8 / B：版本 + schema 都通过后才做）
+Enter-Phase 8 "裁剪旧版本目录"
 Log "---- 裁剪旧版本目录（保留当前 $newVersion 与上一个 $($rt.version)）----"
 $prune = Invoke-PruneOldVersions -RunRoot $runDir -KeepVersion $newVersion -PrevVersion $rt.version
 if ($prune.removed.Count -gt 0) {
@@ -765,11 +838,70 @@ if ($prune.removed.Count -gt 0) {
 if ($prune.kept.Count -gt 0) { Log "保留：$($prune.kept -join ', ')" }
 if ($prune.skipped.Count -gt 0) { Log "跳过（运行中或删除失败）：$($prune.skipped -join ', ')" }
 
-# 8. 收尾
-Log "升级完成：$($rt.version) → $newVersion"
-Log "端口：$($rt.port) → $($data.port)（一般不变）"
-Log "数据备份：$backupRoot"
-Log "上一个版本目录已保留，可手动回滚：$oldExe"
-Write-Host ""
-Write-Host "升级完成。" -ForegroundColor Green
-exit 0
+    # 8. 收尾
+    Log "升级完成：$($rt.version) → $newVersion"
+    Log "端口：$($rt.port) → $($data.port)（一般不变）"
+    Log "数据备份：$backupRoot"
+    Log "上一个版本目录已保留，可手动回滚：$oldExe"
+    $script:ExitCode = 0
+}
+catch {
+    # 2.1.12：任何未捕获异常都要留下可读痕迹。
+    # 业务失败（Fail 抛出）已在 Fail 里写过"失败："行，这里不再重复记异常；
+    # 意外异常才打印类型与堆栈。
+    $script:StageFailed = $true
+    $script:FailureMessage = $_.Exception.Message
+    $isBiz = ($_.Exception -is [UpgradeFailure])
+    if ($isBiz) {
+        Log ("在第 {0}/8 阶段（{1}）中止：{2}" -f $script:Phase, $script:PhaseName, $_.Exception.Message)
+    } else {
+        Log ("在第 {0}/8 阶段（{1}）发生未捕获异常" -f $script:Phase, $script:PhaseName)
+        Log-Exception $_
+    }
+    # C：如果已经停机、而新版本没起来，**自动把旧版本拉回来**，别把用户扔在"停机但没装"的状态。
+    try {
+        if ($oldExe -and (Test-Path -LiteralPath $oldExe)) {
+            $alive = Get-Process -Name "DSH看门狗" -ErrorAction SilentlyContinue |
+                Where-Object { $_.Path -eq $newExe }
+            if ($null -eq $alive) {
+                Log "已停机且新版未就绪，回滚启动旧版本…"
+                $rollArgs = @("--port", "$($rt.port)", "--data-dir", $dataDir)
+                Start-Process -FilePath $oldExe -ArgumentList $rollArgs -WorkingDirectory (Split-Path $oldExe) | Out-Null
+                Start-Sleep -Seconds 3
+                $back = $null
+                try { $back = Wait-Port $rt.port 15 } catch { }
+                if ($null -ne $back) {
+                    Log ("已回滚启动旧版本（版本 " + $back.version + "，端口 " + $back.port + "）")
+                } else {
+                    Log "警告：已尝试拉起旧版本，但 15 秒内未就绪，请手工启动：" + $oldExe
+                }
+            } else {
+                Log "新版进程仍在运行，跳过回滚启动"
+            }
+        }
+    } catch {
+        Log ("回滚启动也失败了：" + $_.Exception.Message + "；请手工启动：" + $oldExe)
+    }
+    $script:ExitCode = 1
+}
+finally {
+    # 2.1.12：无论如何都要有终态行，绝不允许日志停在半路。
+    $verdict = if ($script:StageFailed) { "失败" } else { "成功" }
+    Log ("结束：rc=" + $script:ExitCode + " 结果=" + $verdict + " 最后阶段=" + $script:Phase + "/8（" + $script:PhaseName + "）")
+    if ($script:StageFailed -and -not [string]::IsNullOrWhiteSpace($script:FailureMessage)) {
+        Log ("失败原因：" + $script:FailureMessage)
+    }
+    try {
+        $line = ("[{0}] 结束 rc={1} phase={2}/8 {3}" -f (Get-Date -Format "HH:mm:ss"), $script:ExitCode, $script:Phase, $script:PhaseName)
+        Add-Content -Path $logPath -Value $line -Encoding UTF8
+    } catch { }
+}
+
+if ($script:ExitCode -eq 0) {
+    Write-Host ""
+    Write-Host "升级完成。" -ForegroundColor Green
+} else {
+    Write-Host ""
+    Write-Host "升级失败，详见日志。" -ForegroundColor Red
+}
+exit $script:ExitCode
