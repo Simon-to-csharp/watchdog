@@ -84,49 +84,252 @@ def legacy_backup_dir() -> str:
 
 # ---------------------------------------------------------------- 旧版本目录（2.1.8 / C）
 
-VERSION_DIR_RE = re.compile(r"^DSH看门狗_V(\d+\.\d+\.\d+)$")
+# 2.1.9：两端共用的版本名正则。**逐字符与 升级看门狗.ps1 的 $script:VersionDirPattern 一致**。
+# 只认这两种前缀；DSH_Watchdog_V2.1.8（下划线）、带 .old- 后缀、缺补丁号都不入选。
+VERSION_DIR_RE = re.compile(r"^(?:DSH看门狗|DSH-Watchdog)_V([0-9]+\.[0-9]+\.[0-9]+)$")
+# 版本目录名的字面写法（用于拼接新目录；新目录统一用中文名）
+VERSION_DIR_PREFIX = "DSH看门狗_V"
+# 兜底时允许剥掉的"内层包装层"名字（只认这一个，且必须连续）
+WRAPPER_LEAF = "DSH看门狗"
+
+
+def _is_volume_root(path: str) -> bool:
+    """盘符根（D:\\）或 UNC 根（\\\\server\\share）。"""
+    if not path:
+        return False
+    norm = os.path.normpath(path)
+    drive, tail = os.path.splitdrive(norm)
+    if tail in ("", os.sep, "/"):
+        return True
+    return False
 
 
 def resolve_run_root(start: str = "") -> str:
-    """求"规范运行根"：所有 DSH看门狗_V<ver> 都应该排在同一层，那一层就是根。
+    """求候选运行根。与 升级看门狗.ps1 的 Resolve-RunRoot **同一契约**（方案 §2）。
 
-    与升级脚本 Resolve-RunRoot 同规则（两侧必须一致，否则清理和安装会各算一套）：
-    - 从起点向上走，当前层名字匹配 DSH看门狗_Vx.y.z 就返回它的父目录；
-    - 一路不匹配（exe 被解压在裸包装目录里）就返回起点的父目录——
-      这样新版本装在包装目录**旁边**，不嵌进去。
+    契约（逐条对应方案里的伪代码）：
+      1) exeDir = start 为文件时取其目录，否则取输入目录本身；
+      2) 从 exeDir 起逐层读**祖先自身的名字**（不枚举兄弟、不搜索后代）：
+         名字完整匹配版本名 → 返回当前目录的父目录；
+         到卷根即结束这一轮；
+      3) 兜底：probe = exeDir，只要 probe 不是卷根且末段**恰为** "DSH看门狗" 就上移一层；
+         剥完**直接返回 probe**，不再上推。
+
+    2.1.9 修的两个根因：
+      - 旧正则只认中文前缀 → ASCII 的 DSH-Watchdog_V2.1.8 被漏掉，一路走到兜底；
+      - 兜底剥完层又取了一次父目录 → 从 26-DSH看门狗 多上到 ScriptSpace（工作区根）。
+
+    返回的是**候选**根：它不授予删除或安装权限，调用方必须再过护栏。
     """
-    probe = os.path.abspath(start or paths.exe_dir())
-    # 起点若是文件（exe），先取它的目录
+    raw_start = start or paths.exe_dir()
+    probe = os.path.abspath(raw_start)
     if os.path.isfile(probe):
-        probe = os.path.dirname(probe)
+        exe_dir = os.path.dirname(probe)
+    else:
+        exe_dir = probe
+
+    # 第 2 步：从 exeDir 起找最近的版本祖先
+    probe = exe_dir
     while probe:
         parent = os.path.dirname(probe)
-        if not parent:
-            break
+        if not parent or parent == probe:
+            break                      # 已到卷根
         if VERSION_DIR_RE.match(os.path.basename(probe)):
             return parent
-        if parent == probe:
-            break
         probe = parent
-    # 没找到版本目录：exe 被解压在"包装目录"里（DSH-Watchdog_V2.1.6\DSH看门狗\）。
-    # 要跳到包装目录的**上一级**，否则新版本还嵌在里面。
-    # 规则与升级脚本 Resolve-RunRoot 完全一致（两侧必须同口径）。
-    exe_dir = os.path.abspath(start or paths.exe_dir())
-    if os.path.isfile(exe_dir):
-        exe_dir = os.path.dirname(exe_dir)
+
+    # 第 3 步：兜底——只剥连续且名字恰为 "DSH看门狗" 的内层包装层，剥完直接返回
     probe = exe_dir
-    for _ in range(3):
+    while probe and not _is_volume_root(probe):
+        if os.path.basename(probe) != WRAPPER_LEAF:
+            break
         parent = os.path.dirname(probe)
         if not parent or parent == probe:
             break
-        leaf = os.path.basename(probe)
-        if (leaf == "DSH看门狗" or VERSION_DIR_RE.match(leaf)
-                or re.match(r"^DSH[-_]Watchdog_V\d+\.\d+\.\d+$", leaf)):
-            probe = parent
+        probe = parent
+    return probe
+
+
+# ---------------------------------------------------------------- 护栏（方案 §3）
+
+# 已知的工作区根特征目录名（命中即按工作区拒绝）
+_WORKSPACE_MARKERS = ("ScriptSpace", "WorkBuddyworkspeace", "WorkBuddyworkspace",
+                      "workspace", "Workspace", "projects", "Projects")
+
+# 产品配套目录（不算"非产品项目目录"）
+_PRODUCT_DIRS = ("_internal", "文档", "data", "logs", "updates",
+                 "upgrade-backups", "backups", "assets", "libs", "源码", "临时")
+
+
+def _norm_cmp(path: str) -> str:
+    """Windows 路径比较用：规范化 + casefold（忽略大小写、统一分隔符）。"""
+    return os.path.normcase(os.path.normpath(os.path.abspath(path))).casefold()
+
+
+def _has_reparse_point(path: str) -> bool:
+    """路径本身是否链接/junction/重解析点。"""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    attrs = getattr(st, "st_file_attributes", 0)
+    import stat as _stat
+    if attrs & getattr(_stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+        return True
+    return os.path.islink(path)
+
+
+def _chain_has_reparse(path: str) -> bool:
+    """从 path 一路向上到卷根，任何一层是重解析点就算不安全。"""
+    probe = os.path.abspath(path)
+    while probe and not _is_volume_root(probe):
+        if _has_reparse_point(probe):
+            return True
+        parent = os.path.dirname(probe)
+        if not parent or parent == probe:
+            break
+        probe = parent
+    return False
+
+
+def _looks_like_workspace(root: str) -> tuple:
+    """判定候选根是否像"工作区根"。返回 (是否工作区, 疑点目录名列表)。
+
+    规则（方案 §3.1）：仅看根的**直属目录**；排除已识别产品版本、包装层、
+    产品配套目录后，若有两个或以上独立的非产品项目目录，即按工作区拒绝。
+    """
+    try:
+        entries = [e for e in os.listdir(root)
+                   if os.path.isdir(os.path.join(root, e))]
+    except OSError:
+        return False, []
+    non_product = []
+    for name in entries:
+        if VERSION_DIR_RE.match(name):
             continue
-        break
-    root = os.path.dirname(probe)
-    return root or probe
+        if name == WRAPPER_LEAF:
+            continue
+        if name in _PRODUCT_DIRS:
+            continue
+        non_product.append(name)
+    if len(non_product) >= 2:
+        return True, non_product[:8]
+    return False, non_product
+
+
+def guard_run_root(root: str) -> dict:
+    """护栏 1（先排除危险根）。返回 {ok, code, message, details}。
+
+    危险根一律 UNSAFE_RUN_ROOT；**危险根判定优先于空根特例**。
+    """
+    if not root:
+        return {"ok": False, "code": errors.UNSAFE_RUN_ROOT,
+                "message": "候选运行根为空", "details": {"root": ""}}
+    norm = os.path.normpath(os.path.abspath(root))
+
+    if _is_volume_root(norm):
+        return {"ok": False, "code": errors.UNSAFE_RUN_ROOT,
+                "message": "候选根是盘符根，拒绝在此操作",
+                "details": {"root": norm, "reason": "volume_root"}}
+
+    parts = [p for p in norm.split(os.sep) if p]
+    # C:\Users
+    if len(parts) == 2 and parts[1].lower() == "users":
+        return {"ok": False, "code": errors.UNSAFE_RUN_ROOT,
+                "message": "候选根是用户目录父级，拒绝在此操作",
+                "details": {"root": norm, "reason": "users_root"}}
+    # C:\Users\<用户>
+    if len(parts) == 3 and parts[1].lower() == "users":
+        return {"ok": False, "code": errors.UNSAFE_RUN_ROOT,
+                "message": "候选根是用户配置文件目录，拒绝在此操作",
+                "details": {"root": norm, "reason": "user_profile"}}
+
+    local = (os.environ.get("LOCALAPPDATA") or "").strip()
+    if local and _norm_cmp(norm) == _norm_cmp(local):
+        return {"ok": False, "code": errors.UNSAFE_RUN_ROOT,
+                "message": "候选根是 %LOCALAPPDATA%，拒绝在此操作",
+                "details": {"root": norm, "reason": "localappdata"}}
+
+    for part in parts:
+        if part in _WORKSPACE_MARKERS:
+            return {"ok": False, "code": errors.UNSAFE_RUN_ROOT,
+                    "message": "候选根位于工作区内，拒绝在此操作",
+                    "details": {"root": norm, "reason": "workspace_marker", "marker": part}}
+
+    looks, suspects = _looks_like_workspace(norm)
+    if looks:
+        return {"ok": False, "code": errors.UNSAFE_RUN_ROOT,
+                "message": "候选根像工作区根（有多个非产品项目目录），拒绝在此操作",
+                "details": {"root": norm, "reason": "workspace_dirs", "suspects": suspects}}
+
+    if _chain_has_reparse(norm):
+        return {"ok": False, "code": errors.UNSAFE_RUN_ROOT,
+                "message": "候选根路径含链接/重解析点，归属不明，拒绝",
+                "details": {"root": norm, "reason": "reparse_point"}}
+
+    return {"ok": True, "code": "", "message": "", "details": {"root": norm}}
+
+
+def scan_version_dirs(root: str) -> dict:
+    """护栏 2/3：枚举根的**直属**版本目录，并验证 exe 证据。
+
+    只查 `DSH看门狗.exe` 与 `DSH看门狗\\DSH看门狗.exe` 两个相对位置（方案 §3.2）。
+    """
+    out = {"entries": [], "withExe": [], "withoutExe": [], "error": ""}
+    try:
+        names = sorted(os.listdir(root))
+    except OSError as exc:
+        out["error"] = "listdir:%s" % type(exc).__name__
+        return out
+    for name in names:
+        m = VERSION_DIR_RE.match(name)
+        if not m:
+            continue
+        full = os.path.join(root, name)
+        try:
+            if not os.path.isdir(full):
+                continue
+        except OSError:
+            continue
+        # 只从根的直属目录取，且必须是真实父目录（防止链接绕过）
+        if _norm_cmp(os.path.dirname(os.path.abspath(full))) != _norm_cmp(root):
+            continue
+        exe = ""
+        for rel in ("DSH看门狗.exe", os.path.join(WRAPPER_LEAF, "DSH看门狗.exe")):
+            cand = os.path.join(full, rel)
+            if os.path.isfile(cand) and not _has_reparse_point(cand):
+                exe = cand
+                break
+        entry = {"name": name, "version": m.group(1), "path": full,
+                 "hasExe": bool(exe), "exePath": exe}
+        out["entries"].append(entry)
+        (out["withExe"] if exe else out["withoutExe"]).append(entry)
+    return out
+
+
+def guard_installed(root: str) -> dict:
+    """护栏 2/3 的组合判定：安装与清理共用。
+
+    - 有匹配目录但**全部**缺 exe → VERSION_EXE_MISSING
+    - 零个匹配目录 → NO_INSTALLED_VERSION（调用方决定中止还是返回空结果）
+    """
+    scan = scan_version_dirs(root)
+    if scan["error"]:
+        return {"ok": False, "code": errors.UNSAFE_RUN_ROOT,
+                "message": "读取候选根失败（%s）" % scan["error"],
+                "details": {"root": root, "reason": scan["error"]}, "scan": scan}
+    if not scan["entries"]:
+        return {"ok": False, "code": errors.NO_INSTALLED_VERSION,
+                "message": "此运行根没有直属版本目录",
+                "details": {"root": root, "reason": "no_version_dir"}, "scan": scan}
+    if not scan["withExe"]:
+        return {"ok": False, "code": errors.VERSION_EXE_MISSING,
+                "message": "版本目录里没有 DSH看门狗.exe，拒绝操作",
+                "details": {"root": root, "reason": "exe_missing",
+                            "dirs": [e["name"] for e in scan["withoutExe"][:8]]},
+                "scan": scan}
+    return {"ok": True, "code": "", "message": "",
+            "details": {"root": root}, "scan": scan}
 
 
 def current_version() -> str:
@@ -172,6 +375,18 @@ def _ver_tuple(text: str) -> tuple:
     return tuple(out[:3])
 
 
+def _tree_size(root: str) -> int:
+    """目录总字节数（递归，用于报 bytesFreed）。"""
+    total = 0
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for fn in filenames:
+            try:
+                total += os.path.getsize(os.path.join(dirpath, fn))
+            except OSError:
+                continue
+    return total
+
+
 def _running_exe_paths() -> set:
     """在跑的 DSH看门狗.exe 完整路径（小写）。Windows 上用 psutil 之外的办法拿不到，
     这里走 WMI 的 Win32_Process（不依赖第三方库）。拿不到就返回空集，调用方按"不确定"处理。"""
@@ -192,169 +407,97 @@ def _running_exe_paths() -> set:
     return paths
 
 
-def _scan_old_versions() -> tuple:
-    """扫描规范根下的旧版本目录。返回 (待删列表, 跳过列表, 保留列表)。
+def _scan_old_versions() -> dict:
+    """扫描候选运行根下的旧版本目录。**护栏 1/2/3/4 全过才开始列清单。**
 
-    保留规则：当前版本、上一个版本、以及任何"有进程在跑"的目录。
-    待删项：(full_path, name, size_bytes)
+    返回 {ok, code, message, runRoot, doomed, skipped, kept, guard}。
+    doomed 项：(full_path, name, size_bytes)
+
+    护栏落实（方案 §3）：
+      1) 先排除危险根（盘符根/用户根/LOCALAPPDATA/工作区）→ UNSAFE_RUN_ROOT；
+      2) 只取根的**直属**目录，逐项校验完整版本名 + 真实父目录 + exe 证据；
+         有匹配目录但全缺 exe → VERSION_EXE_MISSING；
+      3) 零个版本目录 → NO_INSTALLED_VERSION（调用方决定返回空结果还是中止）；
+         绝不向父级搜索；
+      4) 按版本号保留当前与上一版（含两种拼写的同版本），按路径保护运行中的目录；
+         候选树含重解析点即跳过。
     """
     root = resolve_run_root()
+    result = {"ok": False, "code": "", "message": "", "runRoot": root,
+              "doomed": [], "skipped": [], "kept": [], "guard": {}}
+
+    # 护栏 1：危险根
+    g1 = guard_run_root(root)
+    if not g1["ok"]:
+        result.update({"code": g1["code"], "message": g1["message"], "guard": g1})
+        return result
+
+    # 护栏 2/3：必须有可验证的已安装版本
+    g2 = guard_installed(root)
+    if not g2["ok"]:
+        result.update({"code": g2["code"], "message": g2["message"], "guard": g2})
+        return result
+    result["guard"] = g2
+
+    scan = g2["scan"]
     cur = current_version()
     prev = _previous_version_hint()
+
+    # 保留集合：当前版本 + 上一版本，**两种拼写都保留**（方案 §3.4）
     keep_names = set()
-    if cur:
-        keep_names.add("DSH看门狗_V" + cur)
-    if prev:
-        keep_names.add("DSH看门狗_V" + prev)
+    for ver in (cur, prev):
+        if not ver:
+            continue
+        keep_names.add(VERSION_DIR_PREFIX + ver)
+        keep_names.add("DSH-Watchdog_V" + ver)
 
     running = _running_exe_paths()
     doomed, skipped, kept = [], [], []
-    try:
-        names = sorted(os.listdir(root))
-    except OSError as exc:
-        return [], [{"path": "(runRoot)", "reason": "listdir:%s" % type(exc).__name__}], []
-
-    for name in names:
-        if not VERSION_DIR_RE.match(name):
-            continue
-        full = os.path.join(root, name)
-        try:
-            if not os.path.isdir(full) or os.path.islink(full):
-                continue
-        except OSError:
-            continue
+    for entry in scan["entries"]:
+        name = entry["name"]
+        full = entry["path"]
         if name in keep_names:
             kept.append(name)
             continue
-        # 运行中：目录里任何 exe 的路径出现在运行集里就跳过
-        exe = os.path.join(full, "DSH看门狗.exe")
-        if exe.lower() in running:
+        # 护栏 4：运行中的目录绝不删
+        exe_low = (entry.get("exePath") or "").lower()
+        if exe_low and exe_low in running:
             skipped.append({"path": name, "reason": "running"})
             continue
         prefix = full.lower().rstrip(os.sep) + os.sep
         if any(p.startswith(prefix) for p in running):
             skipped.append({"path": name, "reason": "running"})
             continue
+        # 护栏 4：候选树含重解析点即跳过
+        if _chain_has_reparse(full):
+            skipped.append({"path": name, "reason": "reparse_point"})
+            continue
         try:
+            if _has_any_reparse_inside(full):
+                skipped.append({"path": name, "reason": "reparse_inside"})
+                continue
             size = _tree_size(full)
         except OSError as exc:
             skipped.append({"path": name, "reason": type(exc).__name__})
             continue
         doomed.append((full, name, size))
-    return doomed, skipped, kept
+
+    result.update({"ok": True, "doomed": doomed, "skipped": skipped, "kept": kept})
+    return result
 
 
-def _entry(name: str, size: int) -> dict:
-    return {"path": name, "bytes": int(size)}
-
-
-def _is_protected(path: str) -> bool:
-    base = os.path.basename(path)
-    return base in PROTECTED_NAMES
-
-
-def _today_str() -> str:
-    return time.strftime("%Y-%m-%d", time.localtime())
-
-
-def _log_is_current(path: str) -> bool:
-    """当天正在写的日志：文件名日期 == 今天，或 mtime 在最近 24 小时内。
-
-    双保险：改系统时间、跨零点、日志刚轮转都可能让单一判据失灵。
-    """
-    name = os.path.basename(path)
-    m = LOG_NAME_RE.match(name)
-    if m and ("%s-%s-%s" % (m.group(1), m.group(2), m.group(3))) == _today_str():
-        return True
-    try:
-        return (time.time() - os.path.getmtime(path)) < 24 * 3600
-    except OSError:
-        return True          # 拿不到 mtime 就当它是当前的，宁可少删
-
-
-def _scan_logs(days: int) -> tuple:
-    """返回 (待删列表, 跳过列表)。按文件名日期 + mtime 双重判断。"""
-    root = logs_dir()
-    doomed, skipped = [], []
-    if not os.path.isdir(root):
-        return doomed, skipped
-    cutoff = time.time() - days * 86400
-    try:
-        names = sorted(os.listdir(root))
-    except OSError as exc:
-        return [], [{"path": "(logs)", "reason": "listdir:%s" % type(exc).__name__}]
-    for name in names:
-        full = os.path.join(root, name)
-        if not os.path.isfile(full):
-            continue
-        if not name.lower().endswith(".log"):
-            continue
-        if _is_protected(full):
-            skipped.append({"path": name, "reason": "protected"})
-            continue
-        if _log_is_current(full):
-            skipped.append({"path": name, "reason": "current_log"})
-            continue
-        try:
-            mtime = os.path.getmtime(full)
-            size = os.path.getsize(full)
-        except OSError as exc:
-            skipped.append({"path": name, "reason": type(exc).__name__})
-            continue
-        if mtime >= cutoff:
-            skipped.append({"path": name, "reason": "within_retention"})
-            continue
-        doomed.append((full, name, size))
-    return doomed, skipped
-
-
-def _scan_flat(root: str) -> tuple:
-    """扫描一个目录下的所有文件与子目录（清空用）。返回 (待删路径, 跳过)。"""
-    doomed, skipped = [], []
-    if not os.path.isdir(root):
-        return doomed, skipped
-    try:
-        names = sorted(os.listdir(root))
-    except OSError as exc:
-        return [], [{"path": "(root)", "reason": "listdir:%s" % type(exc).__name__}]
-    for name in names:
-        full = os.path.join(root, name)
-        if _is_protected(full):
-            skipped.append({"path": name, "reason": "protected"})
-            continue
-        try:
-            if os.path.islink(full):
-                # 不跨链接：符号链接只删链接本身，不跟进去
-                doomed.append((full, name, 0, "link"))
-                continue
-            if os.path.isdir(full):
-                size = _tree_size(full)
-                doomed.append((full, name, size, "dir"))
-            else:
-                doomed.append((full, name, os.path.getsize(full), "file"))
-        except OSError as exc:
-            skipped.append({"path": name, "reason": type(exc).__name__})
-    return doomed, skipped
-
-
-def _tree_size(root: str) -> int:
-    total = 0
-    for dirpath, _dirnames, filenames in os.walk(root):
-        for fn in filenames:
-            try:
-                total += os.path.getsize(os.path.join(dirpath, fn))
-            except OSError:
-                continue
-    return total
-
-
-def _remove(path: str, kind: str) -> None:
-    """删除单个条目。目录用 rmtree，文件用 remove，链接只删链接。"""
-    import shutil
-    if kind == "dir":
-        shutil.rmtree(path)
-        return
-    os.remove(path)
+def _has_any_reparse_inside(root: str, limit: int = 2000) -> bool:
+    """候选树里是否有任何重解析点（有限枚举，防爆炸）。"""
+    seen = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in list(dirnames) + list(filenames):
+            full = os.path.join(dirpath, name)
+            if _has_reparse_point(full):
+                return True
+            seen += 1
+            if seen > limit:
+                return False
+    return False
 
 
 def _run_scope(scope: str, days: int, dry_run: bool) -> dict:
@@ -379,16 +522,37 @@ def _run_scope(scope: str, days: int, dry_run: bool) -> dict:
         return {"deleted": deleted, "bytesFreed": bytes_freed, "skipped": skipped}
 
     if scope == "oldVersions":
-        # 2.1.8 / C：规范运行根下的旧版本程序目录；保留当前与上一个，运行中的绝不删。
-        doomed, skipped, kept = _scan_old_versions()
+        # 2.1.9：护栏 1/2/3/4 全过才列清单；三种拒绝各自有明确错误码。
+        res = _scan_old_versions()
+        root = res["runRoot"]
+        if not res["ok"]:
+            code = res["code"]
+            if code == errors.NO_INSTALLED_VERSION:
+                # 护栏 3：合法空根 —— 不是错误，返回空结果 + note，绝不向父级搜索
+                return {"deleted": 0, "bytesFreed": 0, "skipped": [],
+                        "removed": [], "kept": [], "runRoot": root,
+                        "note": "此运行根没有直属版本目录，已跳过旧版本清理，未向父级搜索"}
+            # 危险根 / 缺 exe / 读取失败：拒绝执行，写进 skipped 并让 note 说明
+            return {"deleted": 0, "bytesFreed": 0,
+                    "skipped": [{"path": "(runRoot)", "reason": code}],
+                    "removed": [], "kept": [], "runRoot": root,
+                    "note": "%s：%s" % (code, res["message"])}
         deleted = 0
         bytes_freed = 0
         removed = []
-        for full, name, size in doomed:
+        skipped = list(res["skipped"])
+        for full, name, size in res["doomed"]:
             if dry_run:
                 deleted += 1
                 bytes_freed += size
                 removed.append({"name": name, "bytes": size})
+                continue
+            # 删除前复核：身份、保护项、重解析点
+            if _norm_cmp(os.path.dirname(full)) != _norm_cmp(root) or not os.path.isdir(full):
+                skipped.append({"path": name, "reason": "identity_changed"})
+                continue
+            if _chain_has_reparse(full):
+                skipped.append({"path": name, "reason": "reparse_point"})
                 continue
             try:
                 import shutil as _sh
@@ -399,9 +563,9 @@ def _run_scope(scope: str, days: int, dry_run: bool) -> dict:
             except OSError as exc:
                 skipped.append({"path": name, "reason": type(exc).__name__})
         out = {"deleted": deleted, "bytesFreed": bytes_freed,
-               "skipped": skipped, "removed": removed, "kept": kept,
-               "runRoot": resolve_run_root()}
-        if not doomed and not skipped:
+               "skipped": skipped, "removed": removed, "kept": res["kept"],
+               "runRoot": root}
+        if not res["doomed"] and not skipped:
             out["note"] = "没有可清理的旧版本目录（已保留当前与上一个）"
         return out
 

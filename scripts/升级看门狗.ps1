@@ -147,10 +147,14 @@ function Resolve-Live {
 # ---------------------------------------------------------------- 版本目录 / 规范根
 
 # 什么算"版本目录"：名字必须是 DSH看门狗_V<数字.数字.数字>
-$script:VersionDirPattern = '^DSH看门狗_V(\d+\.\d+\.\d+)$'
+$script:VersionDirPattern = '^(?:DSH看门狗|DSH-Watchdog)_V([0-9]+\.[0-9]+\.[0-9]+)$'
+# 2.1.9：与 src/maintenance.py 的 VERSION_DIR_RE 逐字符一致（两端共用一条契约）。
+# 只认这两种前缀；DSH_Watchdog_V2.1.8（下划线）、带 .old- 后缀、缺补丁号都不入选。
+$script:VersionDirPrefix = "DSH看门狗_V"
+$script:WrapperLeaf = "DSH看门狗"
 
 function Get-VersionDirName([string]$version) {
-    return "DSH看门狗_V" + $version
+    return $script:VersionDirPrefix + $version
 }
 
 function Test-VersionDirName([string]$name) {
@@ -166,52 +170,197 @@ function Get-VersionFromDirName([string]$name) {
     return $null
 }
 
+function Test-IsVolumeRoot([string]$path) {
+    if ([string]::IsNullOrWhiteSpace($path)) { return $false }
+    $full = [System.IO.Path]::GetFullPath($path)
+    $root = [System.IO.Path]::GetPathRoot($full)
+    return ($full.TrimEnd('\', '/') -eq $root.TrimEnd('\', '/'))
+}
+
 function Resolve-RunRoot([string]$exePath) {
     <#
-      求"规范运行根"：所有 DSH看门狗_V<ver> 目录都应该排在同一层，那一层就是规范根。
+      求候选运行根。与 src/maintenance.py 的 resolve_run_root **同一契约**（方案 §2）。
 
-      规则（2.1.8 / A）：
-        1) 从 exe 所在目录开始向上走；
-        2) 只要**当前这一层**的名字匹配 DSH看门狗_Vx.y.z，说明这一层是版本目录，
-           它的父目录就是规范根，立刻返回；
-        3) 不匹配就继续上一层，直到盘符根为止；
-        4) 一路都没匹配（用户把 exe 解压进了裸包装目录，比如
-           DSH-Watchdog_V2.1.6\DSH看门狗\），则返回**exe 目录的父目录**——
-           这样新版本会装在包装目录旁边，而不是嵌进包装目录里。
-      这样无论旧目录是规范的 DSH看门狗_V2.1.7 还是不自报版本的包装目录，
-      都不会每升一次就多嵌一层。
+      契约：
+        1) exeDir = exe 所在目录；
+        2) 从 exeDir 起逐层读祖先自身的名字（不枚举兄弟、不搜索后代）：
+           完整匹配版本名 → 返回当前目录的父目录；到卷根即结束这一轮；
+        3) 兜底：probe = exeDir，只要 probe 不是卷根且末段**恰为** "DSH看门狗" 就上移一层；
+           剥完**直接返回 probe**，不再上推。
+
+      2.1.9 修的两个根因：
+        - 旧正则只认中文前缀 → ASCII 的 DSH-Watchdog_V2.1.8 被漏掉；
+        - 兜底剥完层又取了一次父目录 → 从 26-DSH看门狗 多上到 ScriptSpace（工作区根）。
     #>
-    $probe = $exePath
+    $exeDir = Split-Path -Parent $exePath
+    if ([string]::IsNullOrWhiteSpace($exeDir)) { $exeDir = $exePath }
+
+    # 第 2 步：找最近的版本祖先
+    $probe = $exeDir
     while ($probe) {
         $parent = Split-Path -Parent $probe
         if ([string]::IsNullOrWhiteSpace($parent)) { break }
+        if (Test-IsVolumeRoot $probe) { break }
         if (Test-VersionDirName (Split-Path -Leaf $probe)) {
             return $parent
         }
         if ($parent -eq $probe) { break }
         $probe = $parent
     }
-    # 没找到版本目录：说明 exe 被解压在"包装目录"里，例如
-    #   DSH-Watchdog_V2.1.6\DSH看门狗\DSH看门狗.exe
-    # 此时要跳到**包装目录的上一级**，否则新版本还会嵌在包装目录里面。
-    # 从 exe 目录往上找，取第一个"名字不像版本目录、也不像 DSH看门狗"的层作为根。
-    $exeDir = Split-Path -Parent $exePath
+
+    # 第 3 步：兜底——只剥连续且名字恰为 "DSH看门狗" 的内层包装层，剥完直接返回
     $probe = $exeDir
-    for ($i = 0; $i -lt 3; $i++) {
+    while ($probe -and -not (Test-IsVolumeRoot $probe)) {
+        if ((Split-Path -Leaf $probe) -ne $script:WrapperLeaf) { break }
         $parent = Split-Path -Parent $probe
         if ([string]::IsNullOrWhiteSpace($parent)) { break }
-        $leaf = Split-Path -Leaf $probe
-        # 丢掉的层：叫 DSH看门狗、或匹配 DSH*_V<ver> 这种包装名
-        if ($leaf -eq "DSH看门狗" -or (Test-VersionDirName $leaf) -or
-            ($leaf -match '^DSH[-_]Watchdog_V\d+\.\d+\.\d+$')) {
-            $probe = $parent
-            continue
-        }
-        break
+        if ($parent -eq $probe) { break }
+        $probe = $parent
     }
-    $root = Split-Path -Parent $probe
-    if ([string]::IsNullOrWhiteSpace($root)) { return $probe }
-    return $root
+    return $probe
+}
+
+# ---------------------------------------------------------------- 护栏（方案 §3）
+
+$script:WorkspaceMarkers = @("ScriptSpace","WorkBuddyworkspeace","WorkBuddyworkspace",
+                             "workspace","Workspace","projects","Projects")
+$script:ProductDirs = @("_internal","文档","data","logs","updates",
+                        "upgrade-backups","backups","assets","libs","源码","临时")
+
+function Test-ReparsePoint([string]$path) {
+    try {
+        $attrs = [System.IO.File]::GetAttributes($path)
+        return (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+    } catch {
+        return $false
+    }
+}
+
+function Test-ChainReparse([string]$path) {
+    $probe = [System.IO.Path]::GetFullPath($path)
+    while ($probe -and -not (Test-IsVolumeRoot $probe)) {
+        if (Test-ReparsePoint $probe) { return $true }
+        $parent = Split-Path -Parent $probe
+        if ([string]::IsNullOrWhiteSpace($parent) -or $parent -eq $probe) { break }
+        $probe = $parent
+    }
+    return $false
+}
+
+function Test-LooksLikeWorkspace([string]$root) {
+    # 返回 @{ looked=$bool; suspects=@(...) }
+    try {
+        $dirs = Get-ChildItem -LiteralPath $root -Directory -ErrorAction Stop
+    } catch {
+        return @{ looked = $false; suspects = @() }
+    }
+    $nonProduct = @()
+    foreach ($d in $dirs) {
+        if (Test-VersionDirName $d.Name) { continue }
+        if ($d.Name -eq $script:WrapperLeaf) { continue }
+        if ($script:ProductDirs -contains $d.Name) { continue }
+        $nonProduct += $d.Name
+    }
+    return @{ looked = ($nonProduct.Count -ge 2); suspects = $nonProduct }
+}
+
+function Test-RunRootSafe([string]$root) {
+    <# 护栏 1。返回 @{ ok=$bool; code=$string; message=$string; reason=$string }。
+       危险根一律 UNSAFE_RUN_ROOT；危险根判定优先于空根特例。 #>
+    if ([string]::IsNullOrWhiteSpace($root)) {
+        return @{ ok=$false; code="UNSAFE_RUN_ROOT"; message="候选运行根为空"; reason="empty" }
+    }
+    $norm = [System.IO.Path]::GetFullPath($root)
+
+    if (Test-IsVolumeRoot $norm) {
+        return @{ ok=$false; code="UNSAFE_RUN_ROOT"; message="候选根是盘符根，拒绝在此操作"; reason="volume_root" }
+    }
+
+    $parts = $norm.Split([char[]]@('\','/'), [StringSplitOptions]::RemoveEmptyEntries)
+    if ($parts.Count -eq 2 -and $parts[1] -eq "Users") {
+        return @{ ok=$false; code="UNSAFE_RUN_ROOT"; message="候选根是用户目录父级，拒绝在此操作"; reason="users_root" }
+    }
+    if ($parts.Count -eq 3 -and $parts[1] -eq "Users") {
+        return @{ ok=$false; code="UNSAFE_RUN_ROOT"; message="候选根是用户配置文件目录，拒绝在此操作"; reason="user_profile" }
+    }
+
+    $local = $env:LOCALAPPDATA
+    if (-not [string]::IsNullOrWhiteSpace($local)) {
+        if ($norm.TrimEnd('\') -eq $local.TrimEnd('\')) {
+            return @{ ok=$false; code="UNSAFE_RUN_ROOT"; message="候选根是 %LOCALAPPDATA%，拒绝在此操作"; reason="localappdata" }
+        }
+    }
+
+    foreach ($p in $parts) {
+        if ($script:WorkspaceMarkers -contains $p) {
+            return @{ ok=$false; code="UNSAFE_RUN_ROOT"; message="候选根位于工作区内，拒绝在此操作"; reason=("workspace_marker:" + $p) }
+        }
+    }
+
+    $ws = Test-LooksLikeWorkspace $norm
+    if ($ws.looked) {
+        return @{ ok=$false; code="UNSAFE_RUN_ROOT"
+                  message="候选根像工作区根（有多个非产品项目目录），拒绝在此操作"
+                  reason=("workspace_dirs:" + ($ws.suspects -join ",")) }
+    }
+
+    if (Test-ChainReparse $norm) {
+        return @{ ok=$false; code="UNSAFE_RUN_ROOT"; message="候选根路径含链接/重解析点，归属不明，拒绝"; reason="reparse_point" }
+    }
+
+    return @{ ok=$true; code=""; message=""; reason="" }
+}
+
+function Get-VersionDirScan([string]$root) {
+    <# 护栏 2/3：枚举根的直属版本目录并验 exe 证据。
+       只查 DSH看门狗.exe 与 DSH看门狗\DSH看门狗.exe 两个相对位置。 #>
+    $entries = @()
+    try {
+        $dirs = Get-ChildItem -LiteralPath $root -Directory -ErrorAction Stop
+    } catch {
+        return @{ entries=@(); withExe=@(); withoutExe=@(); error=("listdir:" + $_.Exception.GetType().Name) }
+    }
+    foreach ($d in $dirs) {
+        if (-not (Test-VersionDirName $d.Name)) { continue }
+        # 必须是根的真实直接子目录
+        $parent = Split-Path -Parent $d.FullName
+        if ($parent.TrimEnd('\') -ne $root.TrimEnd('\')) { continue }
+        $exe = $null
+        foreach ($rel in @("DSH看门狗.exe", "DSH看门狗\DSH看门狗.exe")) {
+            $cand = Join-Path $d.FullName $rel
+            if ((Test-Path -LiteralPath $cand -PathType Leaf) -and -not (Test-ReparsePoint $cand)) {
+                $exe = $cand; break
+            }
+        }
+        $entries += [pscustomobject]@{
+            Name = $d.Name
+            Version = (Get-VersionFromDirName $d.Name)
+            Path = $d.FullName
+            HasExe = ($null -ne $exe)
+            ExePath = $exe
+        }
+    }
+    $with = @($entries | Where-Object { $_.HasExe })
+    $without = @($entries | Where-Object { -not $_.HasExe })
+    return @{ entries=$entries; withExe=$with; withoutExe=$without; error="" }
+}
+
+function Test-InstalledVersion([string]$root) {
+    <# 护栏 2/3 组合：安装与清理共用。
+       - 全缺 exe → VERSION_EXE_MISSING
+       - 零个版本目录 → NO_INSTALLED_VERSION #>
+    $scan = Get-VersionDirScan $root
+    if ($scan.error) {
+        return @{ ok=$false; code="UNSAFE_RUN_ROOT"; message=("读取候选根失败（" + $scan.error + "）"); scan=$scan }
+    }
+    if ($scan.entries.Count -eq 0) {
+        return @{ ok=$false; code="NO_INSTALLED_VERSION"; message="此运行根没有直属版本目录"; scan=$scan }
+    }
+    if ($scan.withExe.Count -eq 0) {
+        return @{ ok=$false; code="VERSION_EXE_MISSING"; message="版本目录里没有 DSH看门狗.exe，拒绝操作"
+                  scan=$scan; dirs=@($scan.withoutExe | ForEach-Object { $_.Name }) }
+    }
+    return @{ ok=$true; code=""; message=""; scan=$scan }
 }
 
 function Get-RunningExePaths {
@@ -411,6 +560,47 @@ if (-not [string]::IsNullOrWhiteSpace($DestDir)) {
     }
     Log "目标目录：$dest"
 }
+
+# 2.1.9 / 护栏 5：安装在**停机之前**验根验目标。
+# 顺序：求候选根 → 验危险根 → 验已安装版本 → 验目标恰为 根\DSH看门狗_V<已验包版本>。
+# 任何一项失败都中止，退出非零，**保留旧进程**（此时还没停机、没动任何文件）。
+$rootCheck = Test-RunRootSafe $runDir
+if (-not $rootCheck.ok) {
+    Log ("升级中止：候选根 [" + $runDir + "] " + $rootCheck.message + "；旧 exe [" + $oldExe + "]，目标 [" + $dest + "]。请核对项目目录。")
+    Fail ("升级中止：" + $rootCheck.code + " —— " + $rootCheck.message + "（reason=" + $rootCheck.reason + "）")
+}
+Log ("运行根校验：安全（" + $runDir + "）")
+
+$instCheck = Test-InstalledVersion $runDir
+if (-not $instCheck.ok) {
+    if ($instCheck.code -eq "NO_INSTALLED_VERSION") {
+        Log ("升级中止：候选根 [" + $runDir + "] 下没有任何 DSH看门狗_V* 目录，无法确认安装归属；旧 exe [" + $oldExe + "]，目标 [" + $dest + "]。")
+    } elseif ($instCheck.code -eq "VERSION_EXE_MISSING") {
+        Log ("升级中止：候选根 [" + $runDir + "] 下的版本目录里找不到 DSH看门狗.exe（" + (($instCheck.dirs) -join ", ") + "）。")
+    } else {
+        Log ("升级中止：候选根校验失败（" + $instCheck.code + "）—— " + $instCheck.message)
+    }
+    Fail ("升级中止：" + $instCheck.code + " —— " + $instCheck.message)
+}
+Log ("安装归属校验：通过（根下 " + $instCheck.scan.entries.Count + " 个版本目录，其中 " + $instCheck.scan.withExe.Count + " 个含 exe）")
+
+# 目标必须恰为 根\DSH看门狗_V<已验包版本>；显式 -DestDir 也不许换根
+$expectDest = Join-Path $runDir (Get-VersionDirName $newVersion)
+if ([System.IO.Path]::GetFullPath($dest).TrimEnd('\') -ne [System.IO.Path]::GetFullPath($expectDest).TrimEnd('\')) {
+    Log ("升级中止：目标目录 [" + $dest + "] 与应然值 [" + $expectDest + "] 不一致（-DestDir 不得换根）。")
+    Fail "升级中止：目标目录与已验运行根不一致"
+}
+# 目标父链必须是这个根，且不含重解析点
+$destParent = Split-Path -Parent ([System.IO.Path]::GetFullPath($dest))
+if ([System.IO.Path]::GetFullPath($destParent).TrimEnd('\') -ne [System.IO.Path]::GetFullPath($runDir).TrimEnd('\')) {
+    Log ("升级中止：目标 [" + $dest + "] 的直接父目录不是已验根 [" + $runDir + "]。")
+    Fail "升级中止：目标父目录与已验根不一致"
+}
+if (Test-ChainReparse ([System.IO.Path]::GetFullPath($dest))) {
+    Log ("升级中止：目标路径 [" + $dest + "] 含链接/重解析点。")
+    Fail "升级中止：目标路径含重解析点"
+}
+Log ("目标校验：通过（" + $dest + "）")
 
 if ($DryRun) {
     Log "[DryRun] 将执行：校验新包（已通过） → 优雅停机 $($rt.version) → 等进程退出 → 备份数据目录 → 解压到 $dest → 以端口 $($rt.port) 启动 → 校验版本"

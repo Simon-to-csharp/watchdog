@@ -1,8 +1,8 @@
 {
-  "version": "2.1.8",
-  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.8/DSH-Watchdog_V2.1.8.zip",
-  "sha256": "6a6024128c927f6bacd77107a06797897b822bf7e6076bc1649d35a39c0b6d06",
-  "size": 31988418,
-  "notes": "升级不再堆旧版本：规范运行根（消除包装层嵌套）、升级后只保留当前与上一版本、清理新增 oldVersions 范围。",
+  "version": "2.1.9",
+  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.9/DSH-Watchdog_V2.1.9.zip",
+  "sha256": "8b0df5629822d0757aaf5db12455ed32a5def339cbd78e3e0723c1a3a1efe43b",
+  "size": 31991998,
+  "notes": "修运行根误判（曾把根算到工作区上一级）：统一版本目录正则、兜底不再多上推一级；新增 UNSAFE_RUN_ROOT / VERSION_EXE_MISSING / NO_INSTALLED_VERSION 三条护栏，清理与安装同口径。",
   "minVersion": "2.0.12"
 }
