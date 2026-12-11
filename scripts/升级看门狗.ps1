@@ -5,8 +5,9 @@
 #   powershell -ExecutionPolicy Bypass -File 升级看门狗.ps1 -Zip "..." -DryRun
 #
 # 设计要点：
-# 1. 优雅退出（/v2/admin/lifecycle），不强杀，避免丢 SQLite WAL。
-# 2. 换包前后各备份一次数据目录，失败自动回滚并拉起旧版。
+# 1. 顺序固定（2.1.7 / M-004）：校验新包 → 请求优雅停机 → 等进程真退出 → 备份 → 解压 → 启动 → 校验。
+#    备份必须在"确认进程已退出"之后取，否则 WAL 模式下 db 与 -wal 可能来自不同时刻。
+# 2. 停机超时一律中止升级，不强杀后继续装（强杀会留下未 checkpoint 的 WAL）。
 # 3. 端口以 runtime.json 为准（端口可能顺延，不写死）。
 # 4. 脚本常驻本目录，升级不会把它删掉。
 
@@ -182,14 +183,31 @@ $verEntry = $names | Where-Object { $_ -eq "DSH看门狗/VERSION.txt" } | Select
 if (-not $hasExe) { Fail "新包里没有 DSH看门狗/DSH看门狗.exe，包不完整" }
 if (-not $hasInternal) { Fail "新包里没有 _internal 目录，包不完整（只拷 exe 会秒退）" }
 
+# 2.1.7 / M-005：缺 VERSION.txt 必须走可读的 Fail，不能在对 null 调 .Open() 处抛原始异常。
+# $verEntry 前面已经查过，这里先判空再用。
+if (-not $verEntry) {
+    Fail "新包里没有 DSH看门狗/VERSION.txt，包不完整（无法确定版本，已中止）"
+}
+$newVersion = $null
 $zipObj = [System.IO.Compression.ZipFile]::OpenRead($Zip)
 try {
     $e = $zipObj.GetEntry("DSH看门狗/VERSION.txt")
+    if ($null -eq $e) { Fail "新包里没有 DSH看门狗/VERSION.txt，包不完整（无法确定版本，已中止）" }
     $reader = New-Object System.IO.StreamReader($e.Open())
-    $newVersion = $reader.ReadToEnd().Trim()
-    $reader.Close()
+    try {
+        $newVersion = $reader.ReadToEnd().Trim()
+    } finally {
+        $reader.Close()
+    }
 } finally { $zipObj.Dispose() }
+
+if ([string]::IsNullOrWhiteSpace($newVersion)) {
+    Fail "新包里的 VERSION.txt 是空文件（无法确定版本，已中止）"
+}
 $newVersion = $newVersion -replace "^[vV]", ""
+if ($newVersion -notmatch '^\d+\.\d+\.\d+$') {
+    Fail "新包里的 VERSION.txt 格式非法：'$newVersion'（应为 x.y.z，已中止）"
+}
 Log "新包版本：$newVersion"
 
 if ($newVersion -eq $rt.version) {
@@ -222,24 +240,12 @@ $dest = Join-Path $runDir ("DSH看门狗_V" + $newVersion)
 Log "目标目录：$dest"
 
 if ($DryRun) {
-    Log "[DryRun] 将执行：停止 $($rt.version) → 备份数据目录 → 解压到 $dest → 以端口 $($rt.port) 启动 → 校验版本"
+    Log "[DryRun] 将执行：校验新包（已通过） → 优雅停机 $($rt.version) → 等进程退出 → 备份数据目录 → 解压到 $dest → 以端口 $($rt.port) 启动 → 校验版本"
     Log "[DryRun] 未做任何改动。"
     exit 0
 }
 
-# 1. 备份
-# 2.1.5：升级备份收进数据目录（<dataDir>\upgrade-backups\），这样"一键清理"能管到它。
-# 用脚本里已经探测好的 $dataDir，不写死任何盘符；$dataDir 在前置检查里由
-# -DataDir / DSH_WATCHDOG_DATA / 便携标记 解析出来，并已用旧 exe 位置复核过。
-$backupRoot = Join-Path $dataDir ("upgrade-backups\" + $rt.version + "-to-" + $newVersion + "-" + $stamp)
-New-Item -ItemType Directory -Path $backupRoot -Force | Out-Null
-foreach ($f in @("watchdog.db", "watchdog.db-wal", "watchdog.db-shm", "auth.json", "owner.key", "runtime.json")) {
-    $src = Join-Path $dataDir $f
-    if (Test-Path $src) { Copy-Item $src -Destination $backupRoot -Force }
-}
-Log "已备份数据目录到：$backupRoot"
-
-# 2. 优雅退出
+# 2. 请求优雅停机并等待进程退出
 $ownerKey = (Get-Content (Join-Path $dataDir "owner.key") -Raw).Trim()
 $headers = @{ "X-Wb-Session-Id" = "wb-upgrade-script"; "X-Watchdog-Owner" = $ownerKey }
 $oldExe = Find-CurrentExe
@@ -264,17 +270,29 @@ while ((Get-Date) -lt $deadline) {
 }
 $still = Get-Process -Name "DSH看门狗" -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $oldExe }
 if ($null -ne $still) {
-    Log "警告：优雅退出未在 $StopTimeoutSec 秒内完成，将强制结束（WAL 可能未合并，备份已在 $backupRoot）"
-    $still | Stop-Process -Force
-    Start-Sleep -Seconds 2
+    # 2.1.7 / M-004：停止超时一律中止升级，不再强杀后继续安装。
+    # 强杀会留下未 checkpoint 的 WAL，之后拿到的"备份"不是一致快照，回滚也不可靠。
+    # 此时还没动过任何文件（备份在停机之后才做），中止是安全的。
+    Fail "优雅退出未在 $StopTimeoutSec 秒内完成（进程仍在运行：$oldExe）。已中止升级，未修改任何文件。请手动关闭看门狗后重试，或用 -StopTimeoutSec 加大等待。"
 }
-Log "旧实例已停止"
+Log "旧实例已停止（已确认进程退出）"
+
+# 3. 一致性快照（2.1.7 / M-004：必须在**确认进程退出之后**取）
+# 顺序改为：校验新包 → 请求优雅停机 → 等进程真退出 → 备份 → 解压 → 启动 → 校验。
+# 之前是先复制再停机，WAL 模式下 db 与 -wal 可能在两次复制之间变化，拿到的不是一致快照。
+$backupRoot = Join-Path $dataDir ("upgrade-backups\" + $rt.version + "-to-" + $newVersion + "-" + $stamp)
+New-Item -ItemType Directory -Path $backupRoot -Force | Out-Null
+foreach ($f in @("watchdog.db", "watchdog.db-wal", "watchdog.db-shm", "auth.json", "owner.key", "runtime.json")) {
+    $src = Join-Path $dataDir $f
+    if (Test-Path $src) { Copy-Item $src -Destination $backupRoot -Force }
+}
+Log "已备份数据目录到：$backupRoot（停机后取的一致性快照）"
 
 # 新版本与所有回滚分支都沿用原端口与数据目录，否则升级后数据"丢"到默认目录。
 # 必须在任何 Start-Process 之前定义。
 $startArgs = @("--port", "$($rt.port)", "--data-dir", $dataDir)
 
-# 3. 解压新版
+# 4. 解压新版
 if (Test-Path $dest) {
     Log "目标目录已存在，先移到 .old-$stamp"
     Move-Item $dest (Join-Path $runDir ("DSH看门狗_V" + $newVersion + ".old-" + $stamp)) -Force
@@ -300,7 +318,7 @@ if (-not (Test-Path $newExe)) {
     Fail "解压结果不完整"
 }
 
-# 4. 启动
+# 5. 启动
 try {
     Start-Process -FilePath $newExe -ArgumentList $startArgs -WorkingDirectory $dest | Out-Null
     Log "已启动新版本（端口 $($rt.port)，数据目录 $dataDir）"
@@ -310,7 +328,7 @@ try {
     Fail "新版本启动失败，已拉起旧版"
 }
 
-# 5. 校验
+# 6. 校验
 $probePort = $rt.port
 $data = Wait-Port $probePort $ReadyTimeoutSec
 if ($null -eq $data) {
@@ -336,7 +354,7 @@ if (-not $okDsh) {
     Log "     DSH 设置 → 浏览器访问 → 复制带 token 的链接 → 粘到看门狗窗口"
 }
 
-# 6. 收尾
+# 7. 收尾
 Log "升级完成：$($rt.version) → $newVersion"
 Log "端口：$($rt.port) → $($data.port)（一般不变）"
 Log "数据备份：$backupRoot"

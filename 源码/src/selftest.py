@@ -202,9 +202,12 @@ def _check_relay(store, ctx, budget):
     if status != 200 or not token:
         _sql(store, "DELETE FROM inbox_message WHERE recipient_wb_session_id=?", (ns,))
         return "fail", "DIAGNOSTIC_UNAVAILABLE", {"stage": "claim", "status": status}
+    # 2.1.7 / M-001：ack 路由是 auth=session，必须带调用方头。
+    # 外层 POST /v2/selftest 的请求头不会继承到这次本机新发的 HTTP 请求，
+    # 所以这里必须显式传同一个临时 namespace；不能靠"放宽 ack 鉴权"来绕。
     status, payload, _ = _http(port, "POST", "/v2/inbox/ack",
                                {"messageId": message_id, "claimToken": token},
-                               timeout=timeout)
+                               headers={"X-Wb-Session-Id": ns}, timeout=timeout)
     state_rows = _sql(store, "SELECT state FROM inbox_message WHERE message_id=?", (message_id,))
     state = state_rows[0][0] if state_rows else None
     purged = _sql(store, "DELETE FROM inbox_message WHERE recipient_wb_session_id=?", (ns,))

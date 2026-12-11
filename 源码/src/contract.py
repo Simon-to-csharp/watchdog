@@ -50,8 +50,15 @@ def _s(kind, **extra):
     return out
 
 
-def _nullable(kind):
-    return {"type": [kind, "null"]}
+def _nullable(kind, **extra):
+    """可空类型。**extra 透传 schema 附加字段（deprecated/description 等）。
+
+    2.1.7 / WDS-05 起需要给可空字段加 deprecated，所以这里接受 kwargs。
+    既有调用（无 kwargs）行为完全不变。
+    """
+    out = {"type": [kind, "null"]}
+    out.update(extra)
+    return out
 
 
 def _obj(props, required=None):
@@ -69,8 +76,8 @@ def _ref(name):
     return {"$ref": "#/components/schemas/" + name}
 
 
-def _nullable_str():
-    return _nullable("string")
+def _nullable_str(**extra):
+    return _nullable("string", **extra)
 
 
 def _nullable_int():
@@ -134,7 +141,12 @@ SCHEMAS = {
 
     "StateData": _obj({
         "protocolVersion": _s("string"),
-        "relay": _obj({"instanceId": _nullable_str(), "baseUrl": _nullable_str()}),
+        # 2.1.7 / WDS-05：relay.baseUrl 与 dsh.webUrl 同值，属兼容别名。
+        # 标 deprecated 但**保留字段与值**（看 /v2/state 的老客户端不能被打断）。
+        "relay": _obj({"instanceId": _nullable_str(),
+                       "baseUrl": _nullable_str(
+                           deprecated=True,
+                           description="已弃用：与 dsh.webUrl 同值的兼容别名，请用 dsh.webUrl")}),
         "dsh": _s("object"),
         "inbox": _obj({"available": _s("integer"), "claimed": _s("integer"),
                        "scope": _s("string"),

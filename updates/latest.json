@@ -1,8 +1,8 @@
 {
-  "version": "2.1.6",
-  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.6/DSH-Watchdog_V2.1.6.zip",
-  "sha256": "e453939d9a6e7c20628371eedd14416003f7648495bc59986a182cbaf1120dfe",
-  "size": 31979943,
-  "notes": "修复更新按钮装不上：打包时重算升级脚本摘要并回读校验；清理新增 legacyBackups（项目根旧备份）。",
+  "version": "2.1.7",
+  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.7/DSH-Watchdog_V2.1.7.zip",
+  "sha256": "4593a8cd95606341ea198b2f05c1bf46140e05e143704aa1ef675f113af303b3",
+  "size": 31981178,
+  "notes": "修复自检误报（relayLoopback ack 补会话头）、DSH 提示词 claim/ack 补头、自检默认六项说明；升级脚本改为停机后再备份、超时中止不强杀、缺 VERSION.txt 受控报错。",
   "minVersion": "2.0.12"
 }

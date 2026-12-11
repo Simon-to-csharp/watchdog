@@ -19,7 +19,7 @@ curl -s -X POST -H "X-Wb-Session-Id: <你的 WorkBuddy 会话 id>" \
   http://127.0.0.1:{port}/v2/selftest
 ```
 
-确认 `/status` 的 `data.dsh.state == "connected"`、`data.hasCredential == true`。自检默认五项，预算 8 秒。请求失败、HTTP 状态非 2xx 或 `ok` 为 false 时停止派活，把 HTTP 状态码、`error.code`、`error.message` 和原始错误 JSON 原文交给用户。
+确认 `/status` 的 `data.dsh.state == "connected"`、`data.hasCredential == true`。自检默认六项（`db` / `port` / `dsh` / `credential` / `ui` / `relayLoopback`），预算 8 秒。请求失败、HTTP 状态非 2xx 或 `ok` 为 false 时停止派活，把 HTTP 状态码、`error.code`、`error.message` 和原始错误 JSON 原文交给用户。
 
 端口以 `/status` 返回的 `port` 为准。看门狗端口按以下规则确定：带 `--port N` 且空闲就使用 N，被占用直接 409；没有 `--port` 时沿用 `runtime.json` 中上次端口，前提是端口不是 7789 且空闲；否则从 `7790–7799` 选择第一个空闲端口；`7789` 永不使用。你不得自行改端口、改 `runtime.json`、重启或关闭看门狗。
 
@@ -164,4 +164,5 @@ curl -s -X POST -H "X-Wb-Session-Id: <你的会话 id>" \
 9. 双方发送 [READY-TO-DELIVER]，由单一出口交付。
 ```
 
-完整接口以 `GET http://127.0.0.1:{port}/openapi.json` 为准。
+**字段命名（2.1.7 补充）：** 顶层 `traceId` 是本次 HTTP 调用的请求追踪号；顶层 `requestId` 是**已弃用**的同值别名，新代码请用 `traceId`；业务请求 ID（投递单号，形如 `req-…`）在 `data.request.requestId`，与上面两者不是同一个东西。
+运维 / 更新 / 清理等管理接口不在本提示词范围内，完整定义见 `GET http://127.0.0.1:{port}/openapi.json`（例如 `GET /v2/update/check`、`POST /v2/maintenance/cleanup`）。

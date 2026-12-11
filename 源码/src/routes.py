@@ -75,6 +75,10 @@ ROUTE_SPECS = [
                # 入口白名单必须先放行，否则新会话的首发送永远 400 INVALID_REQUEST，建会话等于死路。
                ["leaseId", "string", "建会话返回的租约（首发送必填）"],
                ["generation", "integer", "建会话返回的代次（首发送必填）"]],
+         # 2.1.7 / WD-008 WD-009：实现里这两个字段本来就必填（service 校验 id 非空、
+         # text 非空），但 schema 从没声明过 required，生成客户端会允许构造缺字段请求。
+         # 这里只补 schema，不改 handler 行为；send 只有一个合法载荷形式，故不带 oneOfExclusive。
+         oneOf=[["clientMessageId", "text"]],
          resp=["request", "replayed", "lease", "outcome"]),
     dict(m="GET", t="/v2/requests/{requestId}", h="h_request", auth="session", cap="request",
          data="RequestData", sum="查单条投递及其证据",
@@ -145,7 +149,7 @@ ROUTE_SPECS = [
             ["cursor", "string", "上一次的 nextCursor"]],
          resp=["items", "nextCursor", "truncated", "coverage"]),
     dict(m="POST", t="/v2/selftest", h="h_selftest", auth="session", cap="selftest",
-         data="SelftestData", sum="跑自检（默认五项，总预算 8 秒）",
+         data="SelftestData", sum="跑自检（默认六项：db/port/dsh/credential/ui/relayLoopback，总预算 8 秒）",
          body=[["checks", "array", "要跑的项目名"]],
          resp=["runId", "bootId", "startedAt", "finishedAt", "status", "checks"]),
     dict(m="GET", t="/v2/requests", h="h_requests", auth="session", cap="requestHistory",

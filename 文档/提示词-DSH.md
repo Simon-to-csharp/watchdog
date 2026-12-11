@@ -21,7 +21,7 @@ curl -s -X POST -H "X-Wb-Session-Id: $DSH_SESSION_ID" \
   http://127.0.0.1:{port}/v2/selftest
 ```
 
-`/status` 至少确认 `data.dsh.state == "connected"`、`data.hasCredential == true`。自检接口默认执行五项，预算 8 秒。任一请求失败、HTTP 状态非 2xx、`ok` 为 false，立即停止后续投递，把 HTTP 状态码、`error.code`、`error.message` 和原始错误 JSON 原文报给用户。不要自行重试投递、粘 token、重启或改配置。
+`/status` 至少确认 `data.dsh.state == "connected"`、`data.hasCredential == true`。自检接口默认执行六项（`db` / `port` / `dsh` / `credential` / `ui` / `relayLoopback`），预算 8 秒。任一请求失败、HTTP 状态非 2xx、`ok` 为 false，立即停止后续投递，把 HTTP 状态码、`error.code`、`error.message` 和原始错误 JSON 原文报给用户。不要自行重试投递、粘 token、重启或改配置。
 
 看门狗连不上时，只向用户说明需要启动看门狗。凭据失效时，只向用户说明需要在 DSH 的浏览器访问入口重新复制带 token 的链接并粘贴。粘贴动作由用户完成。
 
@@ -63,15 +63,17 @@ curl -s -X POST http://127.0.0.1:{port}/v2/inbox/messages \
 ```bash
 curl -s -H "X-Wb-Session-Id: $DSH_SESSION_ID" \
   "http://127.0.0.1:{port}/v2/inbox/peek?state=available&includeUnassigned=1"
-curl -s -X POST -H "content-type: application/json" \
+curl -s -X POST -H "X-Wb-Session-Id: $DSH_SESSION_ID" \
+  -H "content-type: application/json" \
   -d '{"limit":10,"includeUnassigned":true}' \
   http://127.0.0.1:{port}/v2/inbox/claim
-curl -s -X POST -H "content-type: application/json" \
+curl -s -X POST -H "X-Wb-Session-Id: $DSH_SESSION_ID" \
+  -H "content-type: application/json" \
   -d '{"messageId":"<messageId>","claimToken":"<claimToken>"}' \
   http://127.0.0.1:{port}/v2/inbox/ack
 ```
 
-`peek` 只读，`claim` 领取并建立租约，`ack` 回执。领取后必须在租约内完成 ack。只查 `peek` 会漏掉未指定收件人的留言，领取时使用 `includeUnassigned:true`。
+`peek`、`claim`、`ack` 三个请求都必须带 `X-Wb-Session-Id`（缺头 401）。`peek` 只读，`claim` 领取并建立租约，`ack` 回执。领取后必须在租约内完成 ack。只查 `peek` 会漏掉未指定收件人的留言，领取时使用 `includeUnassigned:true`。
 
 ### 4.3 需要 WorkBuddy 派活给 DSH 时
 
@@ -126,4 +128,5 @@ curl -s -H "X-Wb-Session-Id: <WorkBuddy自己的会话id>" \
 7. 双方发送 [READY-TO-DELIVER]，由单一出口交付。
 ```
 
-完整接口以 `GET http://127.0.0.1:{port}/openapi.json` 为准。
+**字段命名（2.1.7 补充）：** 顶层 `traceId` 是本次 HTTP 调用的请求追踪号；顶层 `requestId` 是**已弃用**的同值别名，新代码请用 `traceId`；业务请求 ID（投递单号，形如 `req-…`）在 `data.request.requestId`，与上面两者不是同一个东西。
+运维 / 更新 / 清理等管理接口不在本提示词范围内，完整定义见 `GET http://127.0.0.1:{port}/openapi.json`（例如 `GET /v2/update/check`、`POST /v2/maintenance/cleanup`）。
