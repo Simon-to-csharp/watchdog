@@ -1,8 +1,8 @@
 {
-  "version": "2.1.15",
-  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.15/DSH-Watchdog_V2.1.15.zip",
-  "sha256": "f5c641bf2a376ef1d4dab7e1b9b8bcb95f20463c7b43d240f3f68ca149964be0",
-  "size": 32002601,
-  "notes": "events 默认收紧：不传参最多 64KB / 50 条，返回 truncated / nextSinceSeq；maxBytes=0 显式取全量；提示词与 OpenAPI 同步。",
+  "version": "2.1.16",
+  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.16/DSH-Watchdog_V2.1.16.zip",
+  "sha256": "52e13e5a26da30f38cb55e226addd51d8211376cf5a8883b5c42465146093550",
+  "size": 32162874,
+  "notes": "升级按钮修复：启动脚本档位改为 plain 优先，脚本输出落盘到 updates/install-*.log，不再静默失败。",
   "minVersion": "2.0.12"
 }

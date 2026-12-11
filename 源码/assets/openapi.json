@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "DSH 看门狗 2.0 API",
-    "version": "2.1.15",
+    "version": "2.1.16",
     "description": "仅回环访问（127.0.0.1）。免头接口：/status、/openapi.json、/v2/prompts/*。auth=session 的路由缺 X-Wb-Session-Id 返回 401 CLIENT_AUTH_REQUIRED；auth=owner 另需 X-Watchdog-Owner（数据目录 owner.key 的一行）。X-Wb-Session-Id 是调用方标识，不是身份认证。未知路径 404 ROUTE_NOT_FOUND；已知路径方法错 405 METHOD_NOT_ALLOWED；未知查询参数或请求字段 400 UNKNOWN_PARAMETER。"
   },
   "servers": [
@@ -5624,7 +5624,7 @@
                 },
                 "example": {
                   "ok": true,
-                  "version": "2.1.15"
+                  "version": "2.1.16"
                 }
               }
             }

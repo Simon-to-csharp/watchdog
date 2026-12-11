@@ -39,10 +39,14 @@ TRUST_FILE = "trusted_updater.json"
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 DETACHED_PROCESS = 0x00000008
 
+# 2.1.16：顺序改为 plain 优先。原因（实测 2.1.14 → 2.1.15）：
+#   spawn=detached 时 Popen 成功、但 powershell.exe 没有控制台，-File 直接退出，
+#   脚本一行都没执行（脚本目录连日志文件都没生成）。
+#   plain（带控制台）是 2.1.11 及以前一直能跑的档位，先保证能跑，再谈脱离 Job。
 SPAWN_ATTEMPTS = (
-    ("breakaway", CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS),
-    ("detached", DETACHED_PROCESS),
     ("plain", 0),
+    ("detached", DETACHED_PROCESS),
+    ("breakaway", CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS),
 )
 
 
@@ -141,13 +145,27 @@ def install(zip_path: str, version: str) -> dict:
                        "startedAt": int(time.time() * 1000), "finishedAt": None,
                        "rc": None, "message": ""})
     logx.log("update.install", "启动升级脚本", version=version, zip=zip_path)
-    # 2.1.14：三级降级启动。前两档失败不报错，继续试下一档；三档全败才报 503。
+    # 2.1.16：PowerShell 的输出落盘，别再用 DEVNULL 吞掉——上次 detached 档
+    # "Popen 成功但脚本一行没跑"，因为 stderr 被丢了，现场零痕迹。
+    log_dir = os.path.join(paths.data_dir(), "updates")
+    try:
+        os.makedirs(log_dir, exist_ok=True)
+    except OSError:
+        log_dir = paths.data_dir()
+    install_log = os.path.join(log_dir, "install-%s.log" % time.strftime("%Y%m%d-%H%M%S"))
+    try:
+        out_fh = open(install_log, "ab", buffering=0)
+    except OSError:
+        out_fh = None
+    # 2.1.16：plain 优先（见 SPAWN_ATTEMPTS 注释）。
     _proc = None
     spawn_used = ""
     spawn_errors = []
     for mode, flags in SPAWN_ATTEMPTS:
         kwargs = {"cwd": paths.exe_dir(),
-                  "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+                  "stdout": out_fh if out_fh is not None else subprocess.DEVNULL,
+                  "stderr": (subprocess.STDOUT if out_fh is not None
+                             else subprocess.DEVNULL),
                   "close_fds": True}
         if flags:
             kwargs["creationflags"] = flags
@@ -174,7 +192,7 @@ def install(zip_path: str, version: str) -> dict:
 
     with _guard:
         _state.update({"spawn": spawn_used,
-                       "message": "spawn=%s" % spawn_used})
+                       "message": "spawn=%s log=%s" % (spawn_used, install_log)})
     logx.log("update.install", "升级脚本已启动", spawn=spawn_used, pid=_proc.pid)
 
     def _watch():
