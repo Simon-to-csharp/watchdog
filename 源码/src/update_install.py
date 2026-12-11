@@ -26,15 +26,30 @@ from . import errors, logx, paths
 # 缺文件或摘要不匹配一律拒绝安装——这比"猜一个能跑就行"重要。
 TRUST_FILE = "trusted_updater.json"
 
-# 2.1.12：CREATE_BREAKAWAY_FROM_JOB 让子进程跳出父进程的 Job（父进程退出不再连坐）；
-#         DETACHED_PROCESS 让它不挂在本进程的控制台上。
-#         两者都是 Windows 专有常量，非 Windows 上取 0（本工具只在 Windows 跑）。
-_DETACHED_FLAGS = 0
-if os.name == "nt":
-    _DETACHED_FLAGS = 0x01000000 | 0x00000008   # CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS
+# 2.1.14：起升级脚本改成**三级降级**，谁成算谁。
+# 为什么：2.1.12 只用 CREATE_BREAKAWAY_FROM_JOB，但该 flag 要求父进程所在 Job 允许 breakaway；
+# 不允许时 CreateProcess 返回 ERROR_ACCESS_DENIED，Python 直接抛 PermissionError，
+# 升级按钮就此打死（实测 2.1.12 上点更新装 2.1.13 报 CAPABILITY_UNAVAILABLE/PermissionError）。
+#
+# 顺序：
+#   1) breakaway  = CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS   跳出 Job（最理想，父进程退出不连坐）
+#   2) detached   = DETACHED_PROCESS                               跳出控制台但仍留在 Job 里
+#   3) plain      = 不传 creationflags                             与 2.1.11 及以前一致
+# 实际用了哪一档写进 /v2/update/status 的 message（spawn=breakaway|detached|plain），便于排错。
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+DETACHED_PROCESS = 0x00000008
+
+SPAWN_ATTEMPTS = (
+    ("breakaway", CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS),
+    ("detached", DETACHED_PROCESS),
+    ("plain", 0),
+)
+
 
 _state = {"state": "idle", "version": "", "path": "", "startedAt": None,
-          "finishedAt": None, "rc": None, "message": ""}
+          "finishedAt": None, "rc": None, "message": "",
+          # 2.1.14：实际用了哪一档启动（breakaway|detached|plain），排错用
+          "spawn": ""}
 _guard = threading.Lock()
 _proc: subprocess.Popen | None = None
 
@@ -126,30 +141,56 @@ def install(zip_path: str, version: str) -> dict:
                        "startedAt": int(time.time() * 1000), "finishedAt": None,
                        "rc": None, "message": ""})
     logx.log("update.install", "启动升级脚本", version=version, zip=zip_path)
-    try:
-        # 2.1.12：**必须让升级脚本脱离本进程的 Job 对象**。
-        # 不脱离时，app 退出（升级脚本会先要求停掉 app）会把子进程一起杀掉——
-        # 脚本正卡在 ExtractToDirectory（30MB，最慢的一步）就被连带终止，
-        # 于是日志停在"已备份"、既无异常也无回滚，用户被停了机却什么都没发生。
-        # 这是 2.1.10→2.1.11 那次"静默死亡"的真实原因。
-        _proc = subprocess.Popen(argv, cwd=paths.exe_dir(),
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                 close_fds=True,
-                                 creationflags=_DETACHED_FLAGS)
-    except OSError as exc:
+    # 2.1.14：三级降级启动。前两档失败不报错，继续试下一档；三档全败才报 503。
+    _proc = None
+    spawn_used = ""
+    spawn_errors = []
+    for mode, flags in SPAWN_ATTEMPTS:
+        kwargs = {"cwd": paths.exe_dir(),
+                  "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+                  "close_fds": True}
+        if flags:
+            kwargs["creationflags"] = flags
+        try:
+            _proc = subprocess.Popen(argv, **kwargs)
+            spawn_used = mode
+            break
+        except OSError as exc:
+            # PermissionError（breakaway 被 Job 拒绝）、以及其它 OSError 都往下试
+            spawn_errors.append("%s:%s" % (mode, type(exc).__name__))
+            logx.log("update.install", "启动档位失败，降级重试",
+                     mode=mode, reason=type(exc).__name__)
+
+    if _proc is None:
         with _guard:
             _state.update({"state": "failed", "finishedAt": int(time.time() * 1000),
-                           "message": "启动失败：%s" % type(exc).__name__})
+                           "spawn": "",
+                           "message": "启动失败：全部档位均失败（%s）" % ", ".join(spawn_errors)})
         raise errors.AppError(503, errors.CAPABILITY_UNAVAILABLE,
-                              "无法启动升级脚本", {"reason": type(exc).__name__})
+                              "无法启动升级脚本（三档均失败）",
+                              {"reason": "spawn_all_failed",
+                               "attempts": spawn_errors,
+                               "nextAction": "run_upgrade_script_manually"})
+
+    with _guard:
+        _state.update({"spawn": spawn_used,
+                       "message": "spawn=%s" % spawn_used})
+    logx.log("update.install", "升级脚本已启动", spawn=spawn_used, pid=_proc.pid)
 
     def _watch():
+        # 2.1.14：判活只看"本进程手里的 Popen 是否还活着 + 它最终退出码"，
+        # 不依赖"父进程还在不在"——脚本可能已 breakaway 成孤儿，父进程也可能先退。
+        # 即使 breakaway 成功、脚本脱离 Job，这个 Popen 句柄仍然有效（同一进程对象）。
         rc = _proc.wait()
         with _guard:
-            _state.update({"state": "done" if rc == 0 else "failed",
+            kept_spawn = _state.get("spawn") or ""
+            ok = (rc == 0)
+            _state.update({"state": "done" if ok else "failed",
                            "finishedAt": int(time.time() * 1000), "rc": rc,
-                           "message": "" if rc == 0 else "升级脚本退出码 %d" % rc})
-        logx.log("update.install", "升级脚本结束", rc=rc)
+                           "spawn": kept_spawn,
+                           "message": ("spawn=%s" % kept_spawn) if ok
+                                      else ("spawn=%s 升级脚本退出码 %d" % (kept_spawn, rc))})
+        logx.log("update.install", "升级脚本结束", rc=rc, spawn=kept_spawn)
 
     threading.Thread(target=_watch, name="update-install", daemon=True).start()
     return status()

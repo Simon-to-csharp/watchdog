@@ -378,6 +378,11 @@ SCHEMAS = {
         "version": _s("string"), "path": _s("string"),
         "startedAt": _nullable_int(), "finishedAt": _nullable_int(),
         "rc": _nullable_int(), "message": _s("string"),
+        # 2.1.14：升级脚本实际用哪一档启动（三级降级的结果）
+        "spawn": _s("string", enum=["breakaway", "detached", "plain"],
+                    description="升级脚本的启动档位：breakaway=脱离 Job（最优）；"
+                                "detached=脱离控制台但仍在 Job；plain=不带 flags。"
+                                "同时体现在 message 的 spawn= 前缀里。"),
     }, ["state", "version"]),
     # 2.1.5 / 一键清理：每个 scope 报 deleted/bytesFreed/skipped，失败逐项记 skipped 不整体失败
     "CleanupScopeResult": _obj({

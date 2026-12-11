@@ -1,8 +1,8 @@
 {
-  "version": "2.1.13",
-  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.13/DSH-Watchdog_V2.1.13.zip",
-  "sha256": "c5fc0fced50e4e3627c8b1b6b2c6f47a48cb70a50080f9f855980b020f959db9",
-  "size": 32160784,
-  "notes": "验证 2.1.12 的升级可靠化：阶段面包屑与终态日志在本次升级中生效。",
+  "version": "2.1.14",
+  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.14/DSH-Watchdog_V2.1.14.zip",
+  "sha256": "55d4ed6be3ec785384e82a99ea1a383d38b1e1455b06b98650e9a43049318ca0",
+  "size": 32160627,
+  "notes": "修 2.1.12 引入的启动回归：起升级脚本改为 breakaway → detached → plain 三级降级，并在 update/status 记录 spawn 档位。",
   "minVersion": "2.0.12"
 }
