@@ -389,6 +389,12 @@ SCHEMAS = {
                              ["name", "bytes"])),
         "kept": _arr(_s("string")),
         "runRoot": _s("string"),
+        # 2.1.10：候选根是怎么算出来的（诊断用，只 oldVersions 带）
+        "runRootResolvedBy": _s("string", enum=["version-dir-parent", "wrapper-strip", "explicit"],
+                                description="候选运行根的来源："
+                                            "version-dir-parent=向上找到版本目录并取父级；"
+                                            "wrapper-strip=剥掉内层 DSH看门狗 包装层后推出；"
+                                            "explicit=调用方显式指定。与 runRoot 同一次计算产出。"),
         "note": _s("string"),
     }, ["deleted", "bytesFreed"]),
     "CleanupData": _obj({

@@ -150,6 +150,60 @@ def resolve_run_root(start: str = "") -> str:
     return probe
 
 
+def resolve_run_root_detail(start: str = "", explicit: bool = False) -> dict:
+    """求候选根，并给出**它是怎么算出来的**（2.1.10）。
+
+    返回 {root, resolvedBy}：
+      - "version-dir-parent"：向上找到版本目录、返回其父目录（正常情况）
+      - "wrapper-strip"：根是靠剥离包装层推出来的（exe 在 DSH-Watchdog_Vx\\DSH看门狗\\ 里）
+      - "explicit"：调用方显式给了根（有该入口时）
+
+    与 resolve_run_root 共用同一段判定逻辑，只是多记一个来源，**结果必须完全一致**。
+    预演与实删都调这一个函数，所以两边看到的 resolvedBy 必然相同。
+    """
+    raw_start = start or paths.exe_dir()
+    probe = os.path.abspath(raw_start)
+    if os.path.isfile(probe):
+        exe_dir = os.path.dirname(probe)
+    else:
+        exe_dir = probe
+
+    # 第 2 步：版本目录父级
+    # 注意区分"exe 直接在版本目录里"与"exe 在包装层里的版本目录中"：
+    #   规范  P\DSH看门狗_V2.1.8\DSH看门狗.exe          → 命中的祖先 == exe_dir 本身 → version-dir-parent
+    #   包装  P\DSH-Watchdog_V2.1.8\DSH看门狗\DSH看门狗.exe → 命中的祖先在 exe_dir 之上 → wrapper-strip
+    # 两者 root 相同，但来源不同：后者的根是靠"剥掉内层 DSH看门狗 再取版本目录父级"得来的。
+    probe = exe_dir
+    while probe:
+        parent = os.path.dirname(probe)
+        if not parent or parent == probe:
+            break
+        if VERSION_DIR_RE.match(os.path.basename(probe)):
+            if explicit:
+                return {"root": parent, "resolvedBy": "explicit"}
+            if os.path.normcase(probe) == os.path.normcase(exe_dir):
+                return {"root": parent, "resolvedBy": "version-dir-parent"}
+            return {"root": parent, "resolvedBy": "wrapper-strip"}
+        probe = parent
+
+    # 第 3 步：包装层剥离
+    probe = exe_dir
+    stripped = 0
+    while probe and not _is_volume_root(probe):
+        if os.path.basename(probe) != WRAPPER_LEAF:
+            break
+        parent = os.path.dirname(probe)
+        if not parent or parent == probe:
+            break
+        probe = parent
+        stripped += 1
+    if explicit:
+        return {"root": probe, "resolvedBy": "explicit"}
+    # 剥过层就是 wrapper-strip；一层没剥（平铺布局）也算兜底，归到 wrapper-strip
+    # —— 平铺时"根 = exe 所在目录"同样不是由版本目录推出来的，用同一个来源名更诚实。
+    return {"root": probe, "resolvedBy": "wrapper-strip"}
+
+
 # ---------------------------------------------------------------- 护栏（方案 §3）
 
 # 已知的工作区根特征目录名（命中即按工作区拒绝）
@@ -422,8 +476,11 @@ def _scan_old_versions() -> dict:
       4) 按版本号保留当前与上一版（含两种拼写的同版本），按路径保护运行中的目录；
          候选树含重解析点即跳过。
     """
-    root = resolve_run_root()
+    detail = resolve_run_root_detail()
+    root = detail["root"]
+    resolved_by = detail["resolvedBy"]
     result = {"ok": False, "code": "", "message": "", "runRoot": root,
+              "runRootResolvedBy": resolved_by,
               "doomed": [], "skipped": [], "kept": [], "guard": {}}
 
     # 护栏 1：危险根
@@ -531,11 +588,13 @@ def _run_scope(scope: str, days: int, dry_run: bool) -> dict:
                 # 护栏 3：合法空根 —— 不是错误，返回空结果 + note，绝不向父级搜索
                 return {"deleted": 0, "bytesFreed": 0, "skipped": [],
                         "removed": [], "kept": [], "runRoot": root,
+                        "runRootResolvedBy": res.get("runRootResolvedBy") or "",
                         "note": "此运行根没有直属版本目录，已跳过旧版本清理，未向父级搜索"}
             # 危险根 / 缺 exe / 读取失败：拒绝执行，写进 skipped 并让 note 说明
             return {"deleted": 0, "bytesFreed": 0,
                     "skipped": [{"path": "(runRoot)", "reason": code}],
                     "removed": [], "kept": [], "runRoot": root,
+                    "runRootResolvedBy": res.get("runRootResolvedBy") or "",
                     "note": "%s：%s" % (code, res["message"])}
         deleted = 0
         bytes_freed = 0
@@ -564,7 +623,8 @@ def _run_scope(scope: str, days: int, dry_run: bool) -> dict:
                 skipped.append({"path": name, "reason": type(exc).__name__})
         out = {"deleted": deleted, "bytesFreed": bytes_freed,
                "skipped": skipped, "removed": removed, "kept": res["kept"],
-               "runRoot": root}
+               "runRoot": root,
+               "runRootResolvedBy": res.get("runRootResolvedBy") or ""}
         if not res["doomed"] and not skipped:
             out["note"] = "没有可清理的旧版本目录（已保留当前与上一个）"
         return out
