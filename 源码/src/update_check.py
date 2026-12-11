@@ -28,8 +28,8 @@ from . import errors, logx
 from .version import VERSION as CURRENT_VERSION
 
 # 固定清单地址（发布时把 OWNER 换成真实仓库属主）。客户端不接受任何外部覆盖。
-MANIFEST_URL = ("https://raw.githubusercontent.com/OWNER/watchdog/main/updates/latest.json")
-RELEASE_PAGE = "https://github.com/OWNER/watchdog/releases/latest"
+MANIFEST_URL = ("https://raw.githubusercontent.com/Simon-to-csharp/watchdog/main/updates/latest.json")
+RELEASE_PAGE = "https://github.com/Simon-to-csharp/watchdog/releases/latest"
 
 ALLOWED_HOSTS = ("raw.githubusercontent.com", "github.com")
 # 附件跳转目标：GitHub Release 的签名资源域（方案待决策 2，默认放行精确主机）
