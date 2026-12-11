@@ -1,6 +1,6 @@
 {
   "version": "2.1.1",
-  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.1/DSH看门狗_V2.1.1.zip",
+  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.1/DSH-Watchdog_V2.1.1.zip",
   "sha256": "0ccddba2f1e30d3cc02478789434899b95c49bbcd5dd92ee5cec5e6dc9324b6e",
   "size": 32114032,
   "notes": "修正更新清单地址（占位 OWNER 换成真实仓库属主），客户端现在能真正连上本仓库检查更新。",
