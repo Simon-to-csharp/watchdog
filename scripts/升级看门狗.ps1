@@ -19,7 +19,8 @@ param(
     [int]$StopTimeoutSec = 30,
     [int]$ReadyTimeoutSec = 90,
     [string]$DataDir = "",
-    [int]$Port = 0
+    [int]$Port = 0,
+    [string]$DestDir = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -143,6 +144,162 @@ function Resolve-Live {
     return $null
 }
 
+# ---------------------------------------------------------------- 版本目录 / 规范根
+
+# 什么算"版本目录"：名字必须是 DSH看门狗_V<数字.数字.数字>
+$script:VersionDirPattern = '^DSH看门狗_V(\d+\.\d+\.\d+)$'
+
+function Get-VersionDirName([string]$version) {
+    return "DSH看门狗_V" + $version
+}
+
+function Test-VersionDirName([string]$name) {
+    if ([string]::IsNullOrWhiteSpace($name)) { return $false }
+    return ($name -match $script:VersionDirPattern)
+}
+
+function Get-VersionFromDirName([string]$name) {
+    if (Test-VersionDirName $name) {
+        $m = [regex]::Match($name, $script:VersionDirPattern)
+        return $m.Groups[1].Value
+    }
+    return $null
+}
+
+function Resolve-RunRoot([string]$exePath) {
+    <#
+      求"规范运行根"：所有 DSH看门狗_V<ver> 目录都应该排在同一层，那一层就是规范根。
+
+      规则（2.1.8 / A）：
+        1) 从 exe 所在目录开始向上走；
+        2) 只要**当前这一层**的名字匹配 DSH看门狗_Vx.y.z，说明这一层是版本目录，
+           它的父目录就是规范根，立刻返回；
+        3) 不匹配就继续上一层，直到盘符根为止；
+        4) 一路都没匹配（用户把 exe 解压进了裸包装目录，比如
+           DSH-Watchdog_V2.1.6\DSH看门狗\），则返回**exe 目录的父目录**——
+           这样新版本会装在包装目录旁边，而不是嵌进包装目录里。
+      这样无论旧目录是规范的 DSH看门狗_V2.1.7 还是不自报版本的包装目录，
+      都不会每升一次就多嵌一层。
+    #>
+    $probe = $exePath
+    while ($probe) {
+        $parent = Split-Path -Parent $probe
+        if ([string]::IsNullOrWhiteSpace($parent)) { break }
+        if (Test-VersionDirName (Split-Path -Leaf $probe)) {
+            return $parent
+        }
+        if ($parent -eq $probe) { break }
+        $probe = $parent
+    }
+    # 没找到版本目录：说明 exe 被解压在"包装目录"里，例如
+    #   DSH-Watchdog_V2.1.6\DSH看门狗\DSH看门狗.exe
+    # 此时要跳到**包装目录的上一级**，否则新版本还会嵌在包装目录里面。
+    # 从 exe 目录往上找，取第一个"名字不像版本目录、也不像 DSH看门狗"的层作为根。
+    $exeDir = Split-Path -Parent $exePath
+    $probe = $exeDir
+    for ($i = 0; $i -lt 3; $i++) {
+        $parent = Split-Path -Parent $probe
+        if ([string]::IsNullOrWhiteSpace($parent)) { break }
+        $leaf = Split-Path -Leaf $probe
+        # 丢掉的层：叫 DSH看门狗、或匹配 DSH*_V<ver> 这种包装名
+        if ($leaf -eq "DSH看门狗" -or (Test-VersionDirName $leaf) -or
+            ($leaf -match '^DSH[-_]Watchdog_V\d+\.\d+\.\d+$')) {
+            $probe = $parent
+            continue
+        }
+        break
+    }
+    $root = Split-Path -Parent $probe
+    if ([string]::IsNullOrWhiteSpace($root)) { return $probe }
+    return $root
+}
+
+function Get-RunningExePaths {
+    <# 当前所有在跑的 DSH看门狗.exe 的完整路径（小写、去重）。用于"别删正在用的目录"。 #>
+    $set = @{}
+    $procs = Get-Process -Name "DSH看门狗" -ErrorAction SilentlyContinue
+    foreach ($p in $procs) {
+        try {
+            if ($p.Path) { $set[$p.Path.ToLowerInvariant()] = $true }
+        } catch { }
+    }
+    return $set
+}
+
+function Get-DirSizeBytes([string]$path) {
+    $total = 0
+    try {
+        $files = Get-ChildItem -LiteralPath $path -Recurse -File -ErrorAction SilentlyContinue
+        foreach ($f in $files) { $total += $f.Length }
+    } catch { }
+    return $total
+}
+
+function Invoke-PruneOldVersions {
+    <#
+      2.1.8 / B：升级成功（版本 + schema 都校验通过）后，裁剪规范根下的旧版本目录。
+      保留：当前新版本、升级前的上一个版本（回滚用）。
+      绝不删：正在运行的进程所在目录（按 exe 完整路径比对）。
+      删除失败只记日志，不回滚 —— 清理旧目录失败不影响"升级已成功"这个事实。
+    #>
+    param(
+        [string]$RunRoot,
+        [string]$KeepVersion,     # 当前新版本
+        [string]$PrevVersion      # 升级前版本（可能为空）
+    )
+    $result = @{ removed = @(); freedBytes = 0; kept = @(); skipped = @() }
+    if (-not (Test-Path $RunRoot)) { return $result }
+
+    $keepNames = @()
+    if ($KeepVersion) { $keepNames += (Get-VersionDirName $KeepVersion) }
+    if ($PrevVersion) { $keepNames += (Get-VersionDirName $PrevVersion) }
+
+    $running = Get-RunningExePaths
+
+    $dirs = Get-ChildItem -LiteralPath $RunRoot -Directory -ErrorAction SilentlyContinue |
+        Where-Object { Test-VersionDirName $_.Name } |
+        Sort-Object Name -Descending
+
+    foreach ($d in $dirs) {
+        if ($keepNames -contains $d.Name) {
+            $result.kept += $d.Name
+            continue
+        }
+        # 正在运行的目录绝不删：比对目录里 exe 的完整路径
+        $candExe = Join-Path $d.FullName "DSH看门狗.exe"
+        if ($running.ContainsKey($candExe.ToLowerInvariant())) {
+            Log "跳过 $($d.Name)：该目录下的 exe 正在运行"
+            $result.skipped += $d.Name
+            continue
+        }
+        # 目录里任何一个在跑的 exe 都算占用（防御性）
+        $busy = $false
+        foreach ($k in $running.Keys) {
+            if ($k.StartsWith($d.FullName.ToLowerInvariant() + "\")) { $busy = $true; break }
+        }
+        if ($busy) {
+            Log "跳过 $($d.Name)：目录内仍有进程在运行"
+            $result.skipped += $d.Name
+            continue
+        }
+        $size = Get-DirSizeBytes $d.FullName
+        try {
+            Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop
+            $result.removed += $d.Name
+            $result.freedBytes += $size
+            Log "已删除旧版本目录 $($d.Name)（释放 $(Format-MB $size)）"
+        } catch {
+            Log "删除 $($d.Name) 失败（已跳过，不回滚）：$($_.Exception.Message)"
+            $result.skipped += $d.Name
+        }
+    }
+    return $result
+}
+
+function Format-MB([double]$bytes) {
+    return ("{0:N1} MB" -f ($bytes / 1MB))
+}
+
 Log "==== 看门狗升级 $stamp ===="
 Log "脚本目录：$scriptDir"
 
@@ -234,10 +391,26 @@ if ($isDown -and -not $AllowDowngrade) {
 }
 
 if ($null -eq $oldExe) { Fail "找不到正在运行的 DSH看门狗.exe（请确认看门狗已启动，或用 -DataDir/-Port 指定）" }
+# 2.1.8 / A：规范运行根 + 目标目录
+# 旧实现 $runDir = 旧 exe 的父目录 —— 旧 exe 若在包装目录里（DSH-Watchdog_V2.1.6\DSH看门狗\），
+# 就会在包装目录里再造一层 DSH看门狗_V<ver>，每升一次多嵌一层。现在统一求规范根。
 $oldDir = Split-Path -Parent $oldExe
-$runDir = Split-Path -Parent $oldDir
-$dest = Join-Path $runDir ("DSH看门狗_V" + $newVersion)
-Log "目标目录：$dest"
+if (-not [string]::IsNullOrWhiteSpace($DestDir)) {
+    $dest = [System.IO.Path]::GetFullPath($DestDir)
+    $runDir = Split-Path -Parent $dest
+    Log "目标目录：$dest（由 -DestDir 显式指定）"
+} else {
+    $runDir = Resolve-RunRoot $oldExe
+    $dest = Join-Path $runDir (Get-VersionDirName $newVersion)
+    Log "旧 exe：$oldExe"
+    Log "旧 exe 目录：$oldDir"
+    if (Test-VersionDirName (Split-Path -Leaf $oldDir)) {
+        Log "规范运行根：$runDir（旧目录已是 DSH看门狗_V* 规范命名）"
+    } else {
+        Log "规范运行根：$runDir（旧目录不是 DSH看门狗_V* 命名，新版本装到其父级，避免嵌套）"
+    }
+    Log "目标目录：$dest"
+}
 
 if ($DryRun) {
     Log "[DryRun] 将执行：校验新包（已通过） → 优雅停机 $($rt.version) → 等进程退出 → 备份数据目录 → 解压到 $dest → 以端口 $($rt.port) 启动 → 校验版本"
@@ -349,16 +522,49 @@ if (-not $okVersion) {
     Fail "版本不符，已回滚"
 }
 
+# 2.1.8：schema 也必须在裁剪旧目录之前校验通过，否则说明迁移没成功，不能动旧版本。
+$okSchema = $true
+try {
+    $metaResp = Api "GET" "/v2/meta" $null @{ "X-Wb-Session-Id" = "wb-upgrade-script" } 15
+    $newSchema = $metaResp.data.dbSchemaVersion
+    Log "新实例 schema：$newSchema"
+    if ($null -eq $newSchema) {
+        $okSchema = $false
+        Log "schema 校验：拿不到 dbSchemaVersion"
+    }
+} catch {
+    $okSchema = $false
+    Log "schema 校验请求失败：$($_.Exception.Message)"
+}
+if (-not $okSchema) {
+    Log "schema 校验不通过，回滚（不裁剪旧版本）"
+    Get-Process -Name "DSH看门狗" -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $newExe } | Stop-Process -Force
+    Start-Process -FilePath $oldExe -ArgumentList $startArgs -WorkingDirectory (Split-Path $oldExe) | Out-Null
+    Fail "schema 校验失败，已回滚到 $($rt.version)"
+}
+
 if (-not $okDsh) {
     Log "注意：DSH 未连接（$($data.dsh.state)）。升级本身成功，但需要重新粘 token："
     Log "     DSH 设置 → 浏览器访问 → 复制带 token 的链接 → 粘到看门狗窗口"
 }
 
-# 7. 收尾
+# 7. 裁剪旧版本目录（2.1.8 / B：版本 + schema 都通过后才做）
+Log "---- 裁剪旧版本目录（保留当前 $newVersion 与上一个 $($rt.version)）----"
+$prune = Invoke-PruneOldVersions -RunRoot $runDir -KeepVersion $newVersion -PrevVersion $rt.version
+if ($prune.removed.Count -gt 0) {
+    Log "已删除 $($prune.removed.Count) 个旧版本目录：$($prune.removed -join ', ')"
+    Log "共释放 $(Format-MB $prune.freedBytes)"
+} else {
+    Log "没有需要删除的旧版本目录"
+}
+if ($prune.kept.Count -gt 0) { Log "保留：$($prune.kept -join ', ')" }
+if ($prune.skipped.Count -gt 0) { Log "跳过（运行中或删除失败）：$($prune.skipped -join ', ')" }
+
+# 8. 收尾
 Log "升级完成：$($rt.version) → $newVersion"
 Log "端口：$($rt.port) → $($data.port)（一般不变）"
 Log "数据备份：$backupRoot"
-Log "旧版本目录保留，可手动回滚：$oldExe"
+Log "上一个版本目录已保留，可手动回滚：$oldExe"
 Write-Host ""
 Write-Host "升级完成。" -ForegroundColor Green
 exit 0

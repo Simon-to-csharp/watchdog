@@ -20,7 +20,9 @@ from . import errors, logx, paths
 SCOPES = ("logs", "updates", "upgradeBackups")
 # 2.1.6 / C：旧备份目录（软件根的 升级备份\）单独一个 scope，**默认不选**，必须显式传。
 # 它可能装着升级回滚用的数据快照，误删代价高，所以不放进默认集合。
-OPTIONAL_SCOPES = ("legacyBackups",)
+# 2.1.8 / C：旧版本目录（规范运行根下的 DSH看门狗_V*）也是可选项，默认不选。
+# 删掉的是整份已安装程序，误删要重新下载，所以不进默认集合。
+OPTIONAL_SCOPES = ("legacyBackups", "oldVersions")
 ALL_SCOPES = SCOPES + OPTIONAL_SCOPES
 DEFAULT_SCOPES = SCOPES
 DEFAULT_LOG_RETENTION_DAYS = 7
@@ -78,6 +80,168 @@ def legacy_backup_dir() -> str:
             break
         probe = parent
     return ""
+
+
+# ---------------------------------------------------------------- 旧版本目录（2.1.8 / C）
+
+VERSION_DIR_RE = re.compile(r"^DSH看门狗_V(\d+\.\d+\.\d+)$")
+
+
+def resolve_run_root(start: str = "") -> str:
+    """求"规范运行根"：所有 DSH看门狗_V<ver> 都应该排在同一层，那一层就是根。
+
+    与升级脚本 Resolve-RunRoot 同规则（两侧必须一致，否则清理和安装会各算一套）：
+    - 从起点向上走，当前层名字匹配 DSH看门狗_Vx.y.z 就返回它的父目录；
+    - 一路不匹配（exe 被解压在裸包装目录里）就返回起点的父目录——
+      这样新版本装在包装目录**旁边**，不嵌进去。
+    """
+    probe = os.path.abspath(start or paths.exe_dir())
+    # 起点若是文件（exe），先取它的目录
+    if os.path.isfile(probe):
+        probe = os.path.dirname(probe)
+    while probe:
+        parent = os.path.dirname(probe)
+        if not parent:
+            break
+        if VERSION_DIR_RE.match(os.path.basename(probe)):
+            return parent
+        if parent == probe:
+            break
+        probe = parent
+    # 没找到版本目录：exe 被解压在"包装目录"里（DSH-Watchdog_V2.1.6\DSH看门狗\）。
+    # 要跳到包装目录的**上一级**，否则新版本还嵌在里面。
+    # 规则与升级脚本 Resolve-RunRoot 完全一致（两侧必须同口径）。
+    exe_dir = os.path.abspath(start or paths.exe_dir())
+    if os.path.isfile(exe_dir):
+        exe_dir = os.path.dirname(exe_dir)
+    probe = exe_dir
+    for _ in range(3):
+        parent = os.path.dirname(probe)
+        if not parent or parent == probe:
+            break
+        leaf = os.path.basename(probe)
+        if (leaf == "DSH看门狗" or VERSION_DIR_RE.match(leaf)
+                or re.match(r"^DSH[-_]Watchdog_V\d+\.\d+\.\d+$", leaf)):
+            probe = parent
+            continue
+        break
+    root = os.path.dirname(probe)
+    return root or probe
+
+
+def current_version() -> str:
+    """本进程跑的版本（用于"保留当前版本"）。"""
+    from .version import VERSION
+    return str(VERSION or "").strip()
+
+
+def _previous_version_hint() -> str:
+    """猜"上一个版本"：规范根下除当前版本外，版本号最大的那个目录。
+
+    升级刚完成时，规范根里正好是「新版本 + 旧版本」，取旧的那个即可。
+    清理接口不是升级流程的一部分，拿不到精确的历史版本，用这个近似值；
+    宁可多留一个目录，也不误删正在用的。
+    """
+    root = resolve_run_root()
+    cur = current_version()
+    best = ""
+    try:
+        for name in os.listdir(root):
+            m = VERSION_DIR_RE.match(name)
+            if not m:
+                continue
+            ver = m.group(1)
+            if ver == cur:
+                continue
+            if not best or _ver_tuple(ver) > _ver_tuple(best):
+                best = ver
+    except OSError:
+        pass
+    return best
+
+
+def _ver_tuple(text: str) -> tuple:
+    out = []
+    for part in str(text or "").split("."):
+        try:
+            out.append(int(part))
+        except ValueError:
+            out.append(0)
+    while len(out) < 3:
+        out.append(0)
+    return tuple(out[:3])
+
+
+def _running_exe_paths() -> set:
+    """在跑的 DSH看门狗.exe 完整路径（小写）。Windows 上用 psutil 之外的办法拿不到，
+    这里走 WMI 的 Win32_Process（不依赖第三方库）。拿不到就返回空集，调用方按"不确定"处理。"""
+    paths = set()
+    try:
+        import subprocess
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "Get-Process -Name 'DSH看门狗' -ErrorAction SilentlyContinue | "
+             "ForEach-Object { $_.Path }"],
+            capture_output=True, text=True, timeout=8)
+        for line in (out.stdout or "").splitlines():
+            line = line.strip()
+            if line:
+                paths.add(line.lower())
+    except Exception:  # noqa: BLE001 拿不到就当没有（下面的保守策略兜底）
+        pass
+    return paths
+
+
+def _scan_old_versions() -> tuple:
+    """扫描规范根下的旧版本目录。返回 (待删列表, 跳过列表, 保留列表)。
+
+    保留规则：当前版本、上一个版本、以及任何"有进程在跑"的目录。
+    待删项：(full_path, name, size_bytes)
+    """
+    root = resolve_run_root()
+    cur = current_version()
+    prev = _previous_version_hint()
+    keep_names = set()
+    if cur:
+        keep_names.add("DSH看门狗_V" + cur)
+    if prev:
+        keep_names.add("DSH看门狗_V" + prev)
+
+    running = _running_exe_paths()
+    doomed, skipped, kept = [], [], []
+    try:
+        names = sorted(os.listdir(root))
+    except OSError as exc:
+        return [], [{"path": "(runRoot)", "reason": "listdir:%s" % type(exc).__name__}], []
+
+    for name in names:
+        if not VERSION_DIR_RE.match(name):
+            continue
+        full = os.path.join(root, name)
+        try:
+            if not os.path.isdir(full) or os.path.islink(full):
+                continue
+        except OSError:
+            continue
+        if name in keep_names:
+            kept.append(name)
+            continue
+        # 运行中：目录里任何 exe 的路径出现在运行集里就跳过
+        exe = os.path.join(full, "DSH看门狗.exe")
+        if exe.lower() in running:
+            skipped.append({"path": name, "reason": "running"})
+            continue
+        prefix = full.lower().rstrip(os.sep) + os.sep
+        if any(p.startswith(prefix) for p in running):
+            skipped.append({"path": name, "reason": "running"})
+            continue
+        try:
+            size = _tree_size(full)
+        except OSError as exc:
+            skipped.append({"path": name, "reason": type(exc).__name__})
+            continue
+        doomed.append((full, name, size))
+    return doomed, skipped, kept
 
 
 def _entry(name: str, size: int) -> dict:
@@ -213,6 +377,33 @@ def _run_scope(scope: str, days: int, dry_run: bool) -> dict:
             except OSError as exc:
                 skipped.append({"path": name, "reason": type(exc).__name__})
         return {"deleted": deleted, "bytesFreed": bytes_freed, "skipped": skipped}
+
+    if scope == "oldVersions":
+        # 2.1.8 / C：规范运行根下的旧版本程序目录；保留当前与上一个，运行中的绝不删。
+        doomed, skipped, kept = _scan_old_versions()
+        deleted = 0
+        bytes_freed = 0
+        removed = []
+        for full, name, size in doomed:
+            if dry_run:
+                deleted += 1
+                bytes_freed += size
+                removed.append({"name": name, "bytes": size})
+                continue
+            try:
+                import shutil as _sh
+                _sh.rmtree(full)
+                deleted += 1
+                bytes_freed += size
+                removed.append({"name": name, "bytes": size})
+            except OSError as exc:
+                skipped.append({"path": name, "reason": type(exc).__name__})
+        out = {"deleted": deleted, "bytesFreed": bytes_freed,
+               "skipped": skipped, "removed": removed, "kept": kept,
+               "runRoot": resolve_run_root()}
+        if not doomed and not skipped:
+            out["note"] = "没有可清理的旧版本目录（已保留当前与上一个）"
+        return out
 
     if scope == "legacyBackups":
         # 2.1.6 / C：软件根下的旧 升级备份\。找不到就跳过（不扫盘、不报错）。

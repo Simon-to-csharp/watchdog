@@ -1,8 +1,8 @@
 {
   "batSha256": "d280b0402109bfc0daafdd4cef02f204dca25377580bc19af8e22a22eed25328",
-  "generatedAt": "2026-12-11T07:26:57Z",
+  "generatedAt": "2026-12-11T08:35:47Z",
   "note": "本包内升级脚本的登记摘要。客户端只执行摘要匹配的这份；下载包内的同名单脚本不作为本次安装入口。",
-  "sha256": "c71adea62098107d62bb840cf05beae1178f2a8eecd193cfc28e63a0eaf82fa7",
+  "sha256": "c65278e9d8fd9c6cb2626b9b10a6ddc33a388c0742bec146e30cebc18dc39f96",
   "source": "build.py 打包时按软件根的 升级看门狗.ps1 计算",
-  "version": "V2.1.7"
+  "version": "V2.1.8"
 }
