@@ -39,6 +39,21 @@ MAX_ASSET_BYTES = 512 * 1024 * 1024
 MAX_REDIRECTS = 3
 TIMEOUT_SEC = 8.0
 
+# ---------- 镜像回退（2.1.3） ----------
+# 为什么需要：本机常年开 FastGithub，它把 github.com / release-assets.githubusercontent.com
+# 都解析到 127.0.0.1，而 release-assets 这一跳它接不了，直连下载必超时。
+# 镜像只从下面这份**硬编码**白名单来，且由清单 URL 前缀拼接生成；
+# 绝不接受清单里自带镜像地址——否则清单被篡改就能指向任意主机。
+MIRROR_HOSTS = ("ghfast.top", "gh-proxy.com")
+# 直连快速失败（不要 200 秒），失败立刻转镜像
+DIRECT_TIMEOUT_SEC = 20.0
+# 镜像单次上限。原计划 180 秒，但 180×2 个镜像 = 360 秒已超总预算，
+# 且实测镜像经常"返回 200 但只给几 KB"，长时间等待毫无意义。
+# 60 秒够下完 32MB（镜像正常时 2MB/s 只需 16 秒），不行就换下一条路。
+MIRROR_TIMEOUT_SEC = 60.0
+# 一次下载动作的总预算（直连 + 所有镜像合计）
+DOWNLOAD_TOTAL_BUDGET_SEC = 300.0
+
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -80,13 +95,64 @@ def check_url(url: str, *, allow_asset: bool = False) -> str:
     # IP 字面量一律拒绝（含 IPv4/IPv6、十进制点分）
     if re.fullmatch(r"[\d.]+", host) or ":" in host:
         raise _invalid("ip_literal")
-    allowed = ALLOWED_HOSTS + (ASSET_HOSTS if allow_asset else ())
-    if host not in allowed:
-        raise _invalid("host", got=host, allowed=list(allowed))
     port = parts.port
     if port is not None and port != 443:
         raise _invalid("port", got=port)
+
+    # 镜像形式：https://<镜像域>/<https://原始地址>
+    # 只认这个形状，且内嵌地址本身必须再过一遍白名单，防止镜像把我们当中继去打任意主机。
+    if host in MIRROR_HOSTS:
+        return _check_mirror_url(parts, allow_asset=allow_asset)
+
+    allowed = ALLOWED_HOSTS + (ASSET_HOSTS if allow_asset else ())
+    if host not in allowed:
+        raise _invalid("host", got=host, allowed=list(allowed))
     return urllib.parse.urlunsplit(("https", host, parts.path, parts.query, ""))
+
+
+def _check_mirror_url(parts, *, allow_asset: bool) -> str:
+    """校验镜像 URL：path 必须是 /https://<原始地址>，且原始地址本身合规。"""
+    path = parts.path or ""
+    if not path.startswith("/https://"):
+        raise _invalid("mirror_shape", got=path[:40])
+    inner = path.lstrip("/")
+    if parts.query:
+        inner = inner + "?" + parts.query
+    # 递归校验内嵌地址（allow_asset=True：Release 附件可能本就在 release-assets 域）
+    check_url(inner, allow_asset=allow_asset)
+    return urllib.parse.urlunsplit(("https", parts.hostname, parts.path, parts.query, ""))
+
+
+def mirror_candidates(url: str) -> list:
+    """由**清单 URL** 前缀拼接镜像地址。返回 [(host, url), ...]，按白名单顺序。
+
+    只接受 github.com 的 Release 附件地址；其他主机（例如已经指向 release-assets 的
+    签名地址）不拼镜像——那种地址没有对应的镜像路径规则，硬拼只会得到 404。
+    调用方拿到的列表永远来自硬编码白名单，清单无法注入镜像。
+    """
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return []
+    # 自身也要守一道：scheme 必须 https、不许用户信息、不许非 443 端口。
+    # 不能指望调用方已经验过——这是安全边界，不是便利函数。
+    if parts.scheme.lower() != "https":
+        return []
+    if parts.username or parts.password:
+        return []
+    if parts.port is not None and parts.port != 443:
+        return []
+    host0 = (parts.hostname or "").lower()
+    # 清单地址来自 raw.githubusercontent.com，Release 附件来自 github.com；两者都支持镜像拼接。
+    # 其他主机（例如 release-assets 签名地址）没有对应镜像路径规则，不硬拼。
+    if host0 not in ("github.com", "raw.githubusercontent.com"):
+        return []
+    origin = urllib.parse.urlunsplit(("https", host0, parts.path, parts.query, ""))
+    out = []
+    for host in MIRROR_HOSTS:
+        # 形如 https://ghfast.top/https://github.com/owner/repo/releases/download/...
+        out.append((host, "https://%s/%s" % (host, origin)))
+    return out
 
 
 class _RedirectGuard(urllib.request.HTTPRedirectHandler):
@@ -117,23 +183,20 @@ def _ssl_context():
     return ctx
 
 
-def _fetch_bytes(url: str, *, limit: int, allow_asset: bool = False) -> bytes:
-    """带域名/跳转/大小校验的 GET。超限即中止，不把整个超大响应读进内存。
-
-    注意：opener.open() 不接收 context=（那是 urllib.request.urlopen 的参数），
-    要用指定 SSLContext 必须挂一个 HTTPSHandler。
-    """
+def _fetch_once(url: str, *, limit: int, allow_asset: bool = False,
+                timeout: float | None = None) -> bytes:
+    """单次 GET（带域名/跳转/大小校验）。供直连与镜像复用。"""
     guard = _RedirectGuard(allow_asset=allow_asset)
     https_handler = urllib.request.HTTPSHandler(context=_ssl_context())
     opener = urllib.request.build_opener(https_handler, guard)
-    # 同 update_dl：非 ASCII 路径必须百分号编码，否则 urllib 在 ascii 编码阶段直接抛
-    url = urllib.parse.quote(url, safe=":/?#[]@!$&'()*+,;=%~")
-    req = urllib.request.Request(url, headers={
+    # 非 ASCII 路径必须百分号编码，否则 urllib 在 ascii 编码阶段直接抛
+    quoted = urllib.parse.quote(url, safe=":/?#[]@!$&'()*+,;=%~")
+    req = urllib.request.Request(quoted, headers={
         "User-Agent": "DSH-Watchdog/%s (+local update check)" % CURRENT_VERSION,
         "Accept": "application/json, application/octet-stream",
     })
     try:
-        with opener.open(req, timeout=TIMEOUT_SEC) as resp:
+        with opener.open(req, timeout=timeout or TIMEOUT_SEC) as resp:
             final = resp.geturl()
             check_url(final, allow_asset=allow_asset)
             buf = b""
@@ -148,13 +211,41 @@ def _fetch_bytes(url: str, *, limit: int, allow_asset: bool = False) -> bytes:
     except errors.AppError:
         raise
     except urllib.error.HTTPError as exc:
-        # 404/403 之类：清单不存在属"拿不到"，不是"已是最新"
         raise _unavailable("http_%d" % exc.code)
     except ssl.SSLError as exc:
-        # 证书错误要给手动入口，且不能伪装成最新
         raise _unavailable("tls", reason=type(exc).__name__)
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise _unavailable("network", reason=type(exc).__name__)
+
+
+def _fetch_bytes(url: str, *, limit: int, allow_asset: bool = False) -> bytes:
+    """先直连（快速失败），失败按硬编码镜像白名单依次重试。
+
+    2.1.3：本机 FastGithub 把 github.com / raw.githubusercontent.com 都指向 127.0.0.1，
+    直连必然失败；镜像域名解析到真实 IP，因此清单获取也要能走镜像。
+    """
+    try:
+        return _fetch_once(url, limit=limit, allow_asset=allow_asset,
+                           timeout=DIRECT_TIMEOUT_SEC)
+    except errors.AppError as first:
+        if first.http != 503:
+            raise                      # 内容类错误：换镜像也没意义
+        last = first
+    for host, murl in mirror_candidates(url):
+        try:
+            check_url(murl, allow_asset=allow_asset)
+        except errors.AppError:
+            continue
+        try:
+            return _fetch_once(murl, limit=limit, allow_asset=allow_asset,
+                               timeout=MIRROR_TIMEOUT_SEC)
+        except errors.AppError as exc:
+            if exc.http != 503:
+                raise
+            last = exc
+            logx.log("update.fetch", "清单来源失败，转下一个镜像", host=host,
+                     stage=(exc.details or {}).get("stage"))
+    raise last
 
 
 # ---------------------------------------------------------------- 版本比较
