@@ -273,6 +273,27 @@ SCHEMAS = {
                          "lastTurnEnd": {"oneOf": [_s("object"), {"type": "null"}]},
                          "eventCoverage": _s("string")}, ["state"]),
 
+    # 2.1.17 会话用量观测：纯结构化字段，不混入自然语言句子。
+    "SessionUsage": _obj({
+        "instanceId": _nullable_str(), "dshSessionId": _nullable_str(),
+        "observedThroughSeq": _nullable_int(),
+        "observedEventCount": _s("integer"),
+        "observedPayloadBytes": _s("integer"),
+        "observedTurnCount": _s("integer"),
+        "firstEventAt": _nullable_int(), "lastEventAt": _nullable_int(),
+        "lastObservedAt": _nullable_int(),
+        "coverage": _s("string", enum=["complete", "partial", "unavailable"]),
+        "measurementVersion": _s("integer"),
+        "warningStage": _s("integer", enum=[0, 1, 2]),
+    }, ["observedEventCount", "observedPayloadBytes", "observedTurnCount",
+        "coverage", "warningStage"]),
+
+    "SessionUsageData": _obj({
+        "observedAt": _s("integer"),
+        "items": _arr(_ref("SessionUsage")),
+        "usage": _ref("SessionUsage"),
+    }, ["observedAt", "items", "usage"]),
+
     "ConnectionData": _obj({"instanceId": _s("string"), "endpoint": _s("string"),
                             "verifiedAt": _s("integer"), "capabilities": _s("object")},
                            ["instanceId", "endpoint"]),
@@ -387,10 +408,13 @@ SCHEMAS = {
         "startedAt": _nullable_int(), "finishedAt": _nullable_int(),
         "rc": _nullable_int(), "message": _s("string"),
         # 2.1.14：升级脚本实际用哪一档启动（三级降级的结果）
-        "spawn": _s("string", enum=["breakaway", "detached", "plain"],
-                    description="升级脚本的启动档位：breakaway=脱离 Job（最优）；"
-                                "detached=脱离控制台但仍在 Job；plain=不带 flags。"
-                                "同时体现在 message 的 spawn= 前缀里。"),
+        "spawn": _s("string", enum=["plain", "detached", "breakaway"],
+                    description="升级脚本的启动档位（2.1.16 起按 plain→detached→breakaway "
+                                "顺序尝试）：plain=带控制台（最可靠）；detached=脱离控制台；"
+                                "breakaway=脱离 Job。同时体现在 message 的 spawn= 前缀里。"),
+        # 2.1.16：PowerShell 的 stdout/stderr 落盘位置（升级排错第一现场）
+        "log": _s("string",
+                  description="升级脚本输出日志的完整路径（数据目录 updates 子目录下 install-<时间戳>.log）"),
     }, ["state", "version"]),
     # 2.1.5 / 一键清理：每个 scope 报 deleted/bytesFreed/skipped，失败逐项记 skipped 不整体失败
     "CleanupScopeResult": _obj({

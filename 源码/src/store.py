@@ -14,7 +14,8 @@ import uuid
 from . import errors, logx, paths, roles as rolesx
 
 # 2.0.7：只新增表/索引，不改既有列语义。schema 修订号从 1 升到 2。
-SCHEMA_VERSION = 4
+# 2.1.17：新增 session_usage（会话用量观测摘要），schema 4 → 5。迁移只建表，不动既有列。
+SCHEMA_VERSION = 5
 DEFAULT_IDLE_TIMEOUT_MS = 10 * 60 * 1000  # 规格 §1：默认空闲 10 分钟
 BACKUP_KEEP = 5
 
@@ -209,6 +210,23 @@ CREATE TABLE IF NOT EXISTS request_failure_notice (
   notice_message_id  TEXT,
   created_at         INTEGER NOT NULL
 );
+
+-- 2.1.17 会话用量观测摘要（评估 §5-C）：只存计数与边界，不复制消息正文，不推算 token。
+CREATE TABLE IF NOT EXISTS session_usage (
+  instance_id            TEXT NOT NULL,
+  dsh_session_id         TEXT NOT NULL,
+  observed_through_seq   INTEGER,
+  observed_event_count   INTEGER NOT NULL DEFAULT 0,
+  observed_payload_bytes INTEGER NOT NULL DEFAULT 0,
+  observed_turn_count    INTEGER NOT NULL DEFAULT 0,
+  first_event_at         INTEGER,
+  last_event_at          INTEGER,
+  last_observed_at       INTEGER NOT NULL,
+  coverage               TEXT NOT NULL,
+  measurement_version    INTEGER NOT NULL DEFAULT 1,
+  warning_stage          INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (instance_id, dsh_session_id)
+);
 """
 
 # 依赖「迁移后新增列」的索引：不能在基线 DDL 里建（旧库执行 DDL 时列还不存在），
@@ -285,6 +303,24 @@ CREATE TABLE IF NOT EXISTS request_failure_notice (
   message            TEXT NOT NULL,
   notice_message_id  TEXT,
   created_at         INTEGER NOT NULL
+);
+""",
+    # 4 → 5（2.1.17）：会话用量观测摘要。只建新表，幂等；不碰既有表列，无回填需要。
+    5: """
+CREATE TABLE IF NOT EXISTS session_usage (
+  instance_id            TEXT NOT NULL,
+  dsh_session_id         TEXT NOT NULL,
+  observed_through_seq   INTEGER,
+  observed_event_count   INTEGER NOT NULL DEFAULT 0,
+  observed_payload_bytes INTEGER NOT NULL DEFAULT 0,
+  observed_turn_count    INTEGER NOT NULL DEFAULT 0,
+  first_event_at         INTEGER,
+  last_event_at          INTEGER,
+  last_observed_at       INTEGER NOT NULL,
+  coverage               TEXT NOT NULL,
+  measurement_version    INTEGER NOT NULL DEFAULT 1,
+  warning_stage          INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (instance_id, dsh_session_id)
 );
 """,
 }
@@ -763,3 +799,57 @@ class Store:
     def prep_all(self) -> list:
         rows = self.conn.execute("SELECT * FROM session_prep ORDER BY created_at").fetchall()
         return [dict(r) for r in rows]
+
+    # ---------- session_usage（2.1.17 会话用量观测摘要） ----------
+
+    def usage_get(self, instance_id: str, dsh_session_id: str) -> dict | None:
+        row = self.conn.execute(
+            "SELECT * FROM session_usage WHERE instance_id=? AND dsh_session_id=?",
+            (instance_id, dsh_session_id)).fetchone()
+        return dict(row) if row else None
+
+    def usage_all(self) -> list:
+        rows = self.conn.execute(
+            "SELECT * FROM session_usage ORDER BY last_observed_at DESC").fetchall()
+        return [dict(r) for r in rows]
+
+    def usage_upsert(self, instance_id: str, dsh_session_id: str, fields: dict) -> dict:
+        """写入/更新用量摘要行。只按评估 §5-C 的最小字段集更新，正文永不入表。"""
+        ts = now_ms()
+        self.conn.execute(
+            "INSERT INTO session_usage(instance_id,dsh_session_id,observed_through_seq,"
+            "observed_event_count,observed_payload_bytes,observed_turn_count,"
+            "first_event_at,last_event_at,last_observed_at,coverage,"
+            "measurement_version,warning_stage) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(instance_id,dsh_session_id) DO UPDATE SET "
+            "observed_through_seq=excluded.observed_through_seq,"
+            "observed_event_count=excluded.observed_event_count,"
+            "observed_payload_bytes=excluded.observed_payload_bytes,"
+            "observed_turn_count=excluded.observed_turn_count,"
+            "first_event_at=COALESCE(session_usage.first_event_at,excluded.first_event_at),"
+            "last_event_at=excluded.last_event_at,"
+            "last_observed_at=excluded.last_observed_at,"
+            "coverage=excluded.coverage,"
+            "measurement_version=excluded.measurement_version,"
+            "warning_stage=excluded.warning_stage",
+            (instance_id, dsh_session_id,
+             fields.get("observed_through_seq"),
+             int(fields.get("observed_event_count") or 0),
+             int(fields.get("observed_payload_bytes") or 0),
+             int(fields.get("observed_turn_count") or 0),
+             fields.get("first_event_at"), fields.get("last_event_at"),
+             int(fields.get("last_observed_at") or ts),
+             str(fields.get("coverage") or "partial"),
+             int(fields.get("measurement_version") or 1),
+             int(fields.get("warning_stage") or 0)))
+        return self.usage_get(instance_id, dsh_session_id) or {}
+
+    def usage_set_warning_stage(self, instance_id: str, dsh_session_id: str,
+                                stage: int) -> dict | None:
+        """只推进 warning_stage（每阶段只提醒一次的持久化标记）。"""
+        self.conn.execute(
+            "UPDATE session_usage SET warning_stage=?,last_observed_at=? "
+            "WHERE instance_id=? AND dsh_session_id=?",
+            (int(stage), now_ms(), instance_id, dsh_session_id))
+        return self.usage_get(instance_id, dsh_session_id)

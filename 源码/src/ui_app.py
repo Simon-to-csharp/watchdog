@@ -352,6 +352,21 @@ class Window:
         self.w["hs_empty"] = tk.Label(inner, text="暂无握手", font=FONT_SM, fg="#555", anchor="w")
         self.w["hs_empty"].pack(fill="x")
 
+        # 4.5) 会话用量（2.1.17）：事件数 / 观测字节 / 轮次 / 最近观测时间 + 覆盖标记。
+        #      只软提醒：阈值跨越弹一次 toast（阶段持久化在库，轮询不重复）；部分观测不显示总量。
+        us = self._sec(body, "会话用量（观测值，非模型上下文）")
+        self.w["usage_text"] = tk.Label(us, text="尚无观测记录", font=FONT_SM,
+                                        fg="#555", anchor="w", justify="left")
+        self.w["usage_text"].pack(fill="x")
+        urow = tk.Frame(us)
+        urow.pack(fill="x", pady=(4, 0))
+        ub = ttk.Button(urow, text="刷新用量", width=10, command=self.do_refresh_usage)
+        ub.pack(side="left")
+        self.w["usage_refresh"] = ub
+        self.w["usage_hint"] = tk.Label(urow, text="观测值与模型 token / 上下文窗口无等价关系",
+                                        font=FONT_SM, fg="#555", anchor="w")
+        self.w["usage_hint"].pack(side="left", padx=8)
+
         # 5) 两个提示词复制按钮（独立成块）：正文一律来自 /v2/prompts/{dsh|workbuddy}
         cp = self._sec(body, "提示词（复制即用）")
         grid = tk.Frame(cp)
@@ -768,6 +783,8 @@ class Window:
                     snap["state"] = self.api.state()
                     snap["handshakes"] = (self.api.handshakes() or {}).get("items", [])
                     snap["config"] = self.api.config()
+                    # 2.1.17：轮询只读库内用量摘要（observe=0，不触发上游拉取）
+                    snap["usage"] = self.api.session_usage(observe=False)
                     st_ = snap["status"] or {}
                     inst = st_.get("instanceId") or ((st_.get("dsh") or {}).get("instanceId"))
                     if not inst:
@@ -840,6 +857,11 @@ class Window:
             self._fill_ws_combo()
 
         self._render_handshakes(snap.get("handshakes") or [])
+        if "usage" in snap:
+            try:
+                self._render_usage(snap.get("usage"))
+            except Exception as e:  # noqa: BLE001 - 用量展示失败不阻塞轮询
+                logx.log("ui.usage.render", "用量渲染失败", err=str(e))
 
     def _set_conn_text(self, text: str, color: str) -> None:
         self.w["conn_label"].configure(text=text, fg=color)
@@ -916,6 +938,115 @@ class Window:
                                                                   i.get("generation")))
             btn.pack(side="right")
             self._hs_rows.append(row)
+
+    # ---------- 会话用量（2.1.17） ----------
+
+    @staticmethod
+    def _fmt_bytes(n) -> str:
+        try:
+            n = int(n or 0)
+        except (TypeError, ValueError):
+            n = 0
+        if n >= 1024 * 1024:
+            return "%.1f MiB" % (n / (1024 * 1024.0))
+        if n >= 1024:
+            return "%.1f KiB" % (n / 1024.0)
+        return "%d B" % n
+
+    def _usage_line(self, u: dict) -> str:
+        """单条 usage → 一行展示。coverage=partial 标「部分观测」。"""
+        if not u or not u.get("dshSessionId"):
+            return ""
+        sid = _short(str(u.get("dshSessionId")), 10)
+        cov = " [部分观测]" if u.get("coverage") == "partial" else ""
+        stage = u.get("warningStage") or 0
+        stage_txt = {1: " · 阶段1提醒", 2: " · 阶段2提醒"}.get(stage, "")
+        last_obs = u.get("lastObservedAt")
+        last_txt = ""
+        if last_obs:
+            try:
+                last_txt = time.strftime("%m-%d %H:%M", time.localtime(int(last_obs) / 1000))
+            except (TypeError, ValueError, OSError):
+                last_txt = "--"
+        return ("会话 %s · 事件 %s · 观测 %s · 轮次 %s · 最近观测 %s%s%s"
+                % (sid, u.get("observedEventCount") or 0,
+                   self._fmt_bytes(u.get("observedPayloadBytes")),
+                   u.get("observedTurnCount") or 0,
+                   last_txt, stage_txt, cov))
+
+    def _render_usage(self, data: dict | None) -> None:
+        items = (data or {}).get("items") or []
+        lines = [self._usage_line(u) for u in items]
+        lines = [ln for ln in lines if ln]
+        if lines:
+            self.w["usage_text"].configure(text="\n".join(lines[:6]), fg="#333")
+        else:
+            self.w["usage_text"].configure(text="尚无观测记录", fg="#555")
+
+    def _usage_toast(self, u: dict) -> None:
+        """阶段跨越弹一次 toast（阶段已在库内持久化，重复轮询不会重复弹）。"""
+        stage = u.get("warningStage") or 0
+        text_tpl = {1: "会话已积累较多记录（事件 {n}，观测 {size}）；新议题可另开会话。\n"
+                       "这是观测提醒，不代表模型上下文已满。",
+                    2: "会话记录已较多（事件 {n}，观测 {size}）。\n"
+                       "这是观测提醒，不代表模型上下文已满；新议题可另开会话，"
+                       "另开会话不会清除旧会话上下文。"}.get(stage)
+        if not text_tpl:
+            return
+        msg = text_tpl.format(n=u.get("observedEventCount") or 0,
+                              size=self._fmt_bytes(u.get("observedPayloadBytes")))
+        if u.get("coverage") == "partial":
+            msg += "\n当前为部分观测"
+        try:
+            toast = tk.Toplevel(self.root)
+            toast.title("会话用量提醒")
+            toast.attributes("-topmost", True)
+            tk.Label(toast, text=msg, font=FONT_SM, justify="left",
+                     padx=12, pady=10).pack()
+            ttk.Button(toast, text="知道了", width=10,
+                       command=toast.destroy).pack(pady=(0, 10))
+            toast.update_idletasks()
+            w, h = toast.winfo_reqwidth(), toast.winfo_reqheight()
+            x = self.root.winfo_x() + (self.root.winfo_width() - w) // 2
+            y = self.root.winfo_y() + max(0, (self.root.winfo_height() - h) // 3)
+            toast.geometry("+%d+%d" % (x, y))
+            self.root.after(8000, toast.destroy)
+        except Exception as e:  # noqa: BLE001 - toast 失败不阻塞主流程
+            logx.log("ui.usage.toast", "toast 弹出失败", err=str(e))
+
+    def do_refresh_usage(self) -> None:
+        """手动刷新：observe=1，触发一次上游增量观测（阶段跨越只在此弹 toast）。"""
+        self.w["usage_refresh"].configure(state="disabled")
+        self.w["usage_hint"].configure(text="正在观测…", fg="#b06000")
+
+        def work():
+            out, err = None, None
+            try:
+                out = self.api.session_usage(observe=True)
+            except UiApiError as e:
+                err = e
+            self.root.after(0, lambda: self._on_usage(out, err))
+
+        threading.Thread(target=work, name="ui-usage", daemon=True).start()
+
+    def _on_usage(self, out, err) -> None:
+        self.w["usage_refresh"].configure(state="normal")
+        if err is not None:
+            self.w["usage_hint"].configure(text="用量读取失败：%s" % err.code, fg="#b00020")
+            return
+        self.w["usage_hint"].configure(text="观测值与模型 token / 上下文窗口无等价关系",
+                                       fg="#555")
+        self._render_usage(out)
+        # 每会话每阶段只弹一次：本地记录已弹过的最高阶段，与库内 warning_stage 双保险。
+        prev = getattr(self, "_usage_stage_seen", {})
+        seen = dict(prev)
+        for u in ((out or {}).get("items") or []):
+            key = (u.get("instanceId"), u.get("dshSessionId"))
+            stage = u.get("warningStage") or 0
+            if stage > prev.get(key, 0):
+                self._usage_toast(u)
+            seen[key] = max(stage, prev.get(key, 0))
+        self._usage_stage_seen = seen
 
     # ---------- 动作 ----------
 

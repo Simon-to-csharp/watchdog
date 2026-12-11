@@ -74,6 +74,17 @@ class UiApi:
     def handshakes(self):
         return self._call("GET", "/v2/handshakes")
 
+    def session_usage(self, observe: bool = False, instance_id: str | None = None,
+                      dsh_session_id: str | None = None):
+        """GET /v2/sessions/usage（2.1.17）：会话用量观测摘要。"""
+        from urllib.parse import quote
+        parts = ["observe=1" if observe else "observe=0"]
+        if instance_id:
+            parts.append("instanceId=%s" % quote(instance_id))
+        if dsh_session_id:
+            parts.append("dshSessionId=%s" % quote(dsh_session_id))
+        return self._call("GET", "/v2/sessions/usage?" + "&".join(parts), timeout=60)
+
     def release(self, lease_id: str, generation: int):
         return self._call("POST", "/v2/handshakes/%s/release" % lease_id,
                           {"generation": int(generation)})

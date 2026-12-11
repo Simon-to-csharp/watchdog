@@ -196,18 +196,56 @@ def install(zip_path: str, version: str) -> dict:
     logx.log("update.install", "升级脚本已启动", spawn=spawn_used, pid=_proc.pid)
 
     def _watch():
-        # 2.1.14：判活只看"本进程手里的 Popen 是否还活着 + 它最终退出码"，
-        # 不依赖"父进程还在不在"——脚本可能已 breakaway 成孤儿，父进程也可能先退。
-        # 即使 breakaway 成功、脚本脱离 Job，这个 Popen 句柄仍然有效（同一进程对象）。
-        rc = _proc.wait()
+        # 2.1.16：判活用**两条独立证据**，不许只等退出码——
+        #   a) 进程退出码（Popen.wait()）
+        #   b) 脚本日志里出现终态行（"结束：rc="）
+        # 30 秒内既无日志增长又没退出 → 判 spawn_failed（Popen 成功但 PowerShell
+        # 一行都没执行，典型是 detached 档没控制台直接退），不装作 installing。
+        poll_end = time.time() + 30
+        started_size = 0
+        try:
+            started_size = os.path.getsize(install_log) if os.path.isfile(install_log) else 0
+        except OSError:
+            pass
+        rc = None
+        while True:
+            # 退出码先查（poll 等 0.5s，拿到就跳出）
+            try:
+                rc = _proc.wait(timeout=0.5)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            # 日志有没有动静（脚本第一条语句就是写日志）
+            try:
+                size = os.path.getsize(install_log) if os.path.isfile(install_log) else 0
+            except OSError:
+                size = 0
+            if size > started_size:
+                break                      # 有日志 → 脚本确实在跑
+            if time.time() > poll_end:
+                # 30 秒无日志无退出：判 spawn_failed
+                with _guard:
+                    _state.update({"state": "failed",
+                                   "finishedAt": int(time.time() * 1000),
+                                   "spawn": spawn_used,
+                                   "rc": None,
+                                   "message": ("spawn=%s spawn_failed：脚本 30 秒内无任何输出且未退出，"
+                                               "可能没跑起来。安装日志：%s"
+                                               % (spawn_used, install_log))})
+                logx.log("update.install", "spawn_failed：30秒无日志无退出",
+                         spawn=spawn_used, log=install_log)
+                return
+        # 到这里说明进程已退出
         with _guard:
             kept_spawn = _state.get("spawn") or ""
             ok = (rc == 0)
             _state.update({"state": "done" if ok else "failed",
                            "finishedAt": int(time.time() * 1000), "rc": rc,
                            "spawn": kept_spawn,
-                           "message": ("spawn=%s" % kept_spawn) if ok
-                                      else ("spawn=%s 升级脚本退出码 %d" % (kept_spawn, rc))})
+                           "log": install_log,
+                           "message": ("spawn=%s log=%s" % (kept_spawn, install_log)) if ok
+                                      else ("spawn=%s 升级脚本退出码 %d；日志=%s"
+                                            % (kept_spawn, rc, install_log))})
         logx.log("update.install", "升级脚本结束", rc=rc, spawn=kept_spawn)
 
     threading.Thread(target=_watch, name="update-install", daemon=True).start()

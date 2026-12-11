@@ -126,6 +126,13 @@ ROUTE_SPECS = [
             ["excludeSystemInjection", "boolean", "1/true 时过滤 system-injection"]],
          resp=["shape", "events", "records", "count", "recordCount", "hasMore",
                "nextSinceSeq", "truncatedBy", "coverage", "deprecatedParameters"]),
+    # 2.1.17：只读会话用量观测。默认只读库内摘要（不触发上游拉取）；observe=1 时先增量观测再返回。
+    dict(m="GET", t="/v2/sessions/usage", h="h_session_usage", auth="session", cap="sessionUsage",
+         data="SessionUsageData", sum="读会话用量观测摘要（事件/字节/轮次/覆盖/提醒阶段，只读）",
+         q=[["dshSessionId", "string", "会话；省略=全部已观测会话"],
+            ["instanceId", "string", "实例"],
+            ["observe", "boolean", "1/true 时先做一次上游增量观测再返回（默认只读库）"]],
+         resp=["observedAt", "items", "usage"]),
     dict(m="POST", t="/v2/connection", h="h_connection", auth="none", cap="connection",
          data="ConnectionData", sum="用浏览器访问链接建立 DSH 连接",
          body=[["browserAccessUrl", "string", "带 token 的链接"]],

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "DSH 看门狗 2.0 API",
-    "version": "2.1.16",
+    "version": "2.1.17",
     "description": "仅回环访问（127.0.0.1）。免头接口：/status、/openapi.json、/v2/prompts/*。auth=session 的路由缺 X-Wb-Session-Id 返回 401 CLIENT_AUTH_REQUIRED；auth=owner 另需 X-Watchdog-Owner（数据目录 owner.key 的一行）。X-Wb-Session-Id 是调用方标识，不是身份认证。未知路径 404 ROUTE_NOT_FOUND；已知路径方法错 405 METHOD_NOT_ALLOWED；未知查询参数或请求字段 400 UNKNOWN_PARAMETER。"
   },
   "servers": [
@@ -3148,6 +3148,196 @@
         "security": []
       }
     },
+    "/v2/sessions/usage": {
+      "get": {
+        "operationId": "h_session_usage",
+        "summary": "读会话用量观测摘要（事件/字节/轮次/覆盖/提醒阶段，只读）",
+        "tags": [
+          "sessionUsage"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功信封",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/SessionUsageData"
+                    },
+                    "traceId": {
+                      "type": "string"
+                    },
+                    "requestId": {
+                      "type": "string",
+                      "deprecated": true,
+                      "description": "已弃用：与 traceId 同值的兼容别名，请改用 traceId"
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                    "ok",
+                    "data",
+                    "traceId"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "INVALID_REQUEST / UNKNOWN_PARAMETER / INVALID_ROLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "CLIENT_AUTH_REQUIRED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "ACCESS_DENIED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "REQUEST_NOT_FOUND / ROUTE_NOT_FOUND",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "METHOD_NOT_ALLOWED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "CONFLICT / CLAIM_EXPIRED / IDEMPOTENCY_CONFLICT",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "LEGACY_ENDPOINT_RETIRED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "PAYLOAD_TOO_LARGE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "RATE_LIMITED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "INTERNAL_ERROR",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "UNAVAILABLE / PROMPT_UNAVAILABLE / CONTRACT_UNAVAILABLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "dshSessionId",
+            "in": "query",
+            "required": false,
+            "description": "会话；省略=全部已观测会话",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "instanceId",
+            "in": "query",
+            "required": false,
+            "description": "实例",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "observe",
+            "in": "query",
+            "required": false,
+            "description": "1/true 时先做一次上游增量观测再返回（默认只读库）",
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "security": [
+          {
+            "WbSession": []
+          }
+        ]
+      }
+    },
     "/v2/connection": {
       "post": {
         "operationId": "h_connection",
@@ -5624,7 +5814,7 @@
                 },
                 "example": {
                   "ok": true,
-                  "version": "2.1.16"
+                  "version": "2.1.17"
                 }
               }
             }
@@ -9260,6 +9450,106 @@
           "state"
         ]
       },
+      "SessionUsage": {
+        "type": "object",
+        "properties": {
+          "instanceId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dshSessionId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "observedThroughSeq": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "observedEventCount": {
+            "type": "integer"
+          },
+          "observedPayloadBytes": {
+            "type": "integer"
+          },
+          "observedTurnCount": {
+            "type": "integer"
+          },
+          "firstEventAt": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "lastEventAt": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "lastObservedAt": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "coverage": {
+            "type": "string",
+            "enum": [
+              "complete",
+              "partial",
+              "unavailable"
+            ]
+          },
+          "measurementVersion": {
+            "type": "integer"
+          },
+          "warningStage": {
+            "type": "integer",
+            "enum": [
+              0,
+              1,
+              2
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "observedEventCount",
+          "observedPayloadBytes",
+          "observedTurnCount",
+          "coverage",
+          "warningStage"
+        ]
+      },
+      "SessionUsageData": {
+        "type": "object",
+        "properties": {
+          "observedAt": {
+            "type": "integer"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionUsage"
+            }
+          },
+          "usage": {
+            "$ref": "#/components/schemas/SessionUsage"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "observedAt",
+          "items",
+          "usage"
+        ]
+      },
       "StateData": {
         "type": "object",
         "properties": {
@@ -9622,11 +9912,15 @@
           "spawn": {
             "type": "string",
             "enum": [
-              "breakaway",
+              "plain",
               "detached",
-              "plain"
+              "breakaway"
             ],
-            "description": "升级脚本的启动档位：breakaway=脱离 Job（最优）；detached=脱离控制台但仍在 Job；plain=不带 flags。同时体现在 message 的 spawn= 前缀里。"
+            "description": "升级脚本的启动档位（2.1.16 起按 plain→detached→breakaway 顺序尝试）：plain=带控制台（最可靠）；detached=脱离控制台；breakaway=脱离 Job。同时体现在 message 的 spawn= 前缀里。"
+          },
+          "log": {
+            "type": "string",
+            "description": "升级脚本输出日志的完整路径（数据目录 updates 子目录下 install-<时间戳>.log）"
           }
         },
         "additionalProperties": false,

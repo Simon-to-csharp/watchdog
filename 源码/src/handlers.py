@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from . import auth as authx
 from . import dsh_read, errors, events, failures, inbox as inbx, leases, logx, models, requests as reqs
-from . import roles as rolesx, service, store as st
+from . import roles as rolesx, service, store as st, usage as usagex
 
 APP_VERSION_FALLBACK = "0.0.0"
 PROTOCOL_VERSION = "2"
@@ -376,6 +376,39 @@ def h_session_events(ctx, params, query, body):
              sid=sid, since=args["sinceSeq"], count=data["count"],
              truncatedBy=data["truncatedBy"], coverage=data["coverage"])
     return 200, data
+
+
+def h_session_usage(ctx, params, query, body):
+    """2.1.17 / GET /v2/sessions/usage：会话用量观测，只读。
+
+    默认只读库内摘要，不发上游请求（轮询/wait 场景零成本、零重复提醒）。
+    observe=1 时先做一次上游增量观测（全量预算受限翻页）再返回，供 UI 手动刷新与实测。
+    响应是纯结构化 usage 对象，不塞自然语言句子。
+    """
+    store = ctx["store"]
+    sid_raw = _q(query, "dshSessionId")
+    instance_arg = _q(query, "instanceId")
+    do_observe = str(_q(query, "observe") or "").strip().lower() in ("1", "true")
+    observed_at = st.now_ms()
+
+    if sid_raw:
+        sid = _need_str(sid_raw, "dshSessionId")
+        instance_id = _instance_arg(store, instance_arg)
+        service.instance_of(store, instance_id)
+        if do_observe:
+            usagex.observe_upstream(store, instance_id, sid)
+        row = store.usage_get(instance_id, sid)
+        usage_obj = usagex.public(row)
+        if row is None:
+            # 尚未观测过的会话：结构化给全 0 + coverage=unavailable，不给编造的计数
+            usage_obj = dict(usagex.public(None), instanceId=instance_id,
+                             dshSessionId=sid, lastObservedAt=None)
+        return 200, {"observedAt": observed_at, "items": [usage_obj],
+                     "usage": usage_obj}
+
+    items = [usagex.public(r) for r in store.usage_all()]
+    return 200, {"observedAt": observed_at, "items": items,
+                 "usage": (items[0] if items else usagex.public(None))}
 
 
 # ---------- 连接 ----------
