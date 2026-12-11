@@ -247,6 +247,19 @@ function Test-ChainReparse([string]$path) {
     return $false
 }
 
+function Test-PathHasWorkspaceName([string]$path) {
+    # 路径里是否出现"像工作区"的目录名。**只用于诊断提示，绝不用于拒绝**（2.1.11）。
+    # 2.1.11 之前这条被当成硬拒条件，导致装在 ScriptSpace\26-DSH看门狗 下的
+    # 正规产品目录被判"位于工作区内"，清理与升级全部被拦（误杀）。
+    if ([string]::IsNullOrWhiteSpace($path)) { return $false }
+    $full = [System.IO.Path]::GetFullPath($path)
+    $segs = $full.Split([char[]]@('\','/'), [StringSplitOptions]::RemoveEmptyEntries)
+    foreach ($seg in $segs) {
+        if ($script:WorkspaceMarkers -contains $seg) { return $true }
+    }
+    return $false
+}
+
 function Test-LooksLikeWorkspace([string]$root) {
     # 返回 @{ looked=$bool; suspects=@(...) }
     try {
@@ -291,24 +304,26 @@ function Test-RunRootSafe([string]$root) {
         }
     }
 
-    foreach ($p in $parts) {
-        if ($script:WorkspaceMarkers -contains $p) {
-            return @{ ok=$false; code="UNSAFE_RUN_ROOT"; message="候选根位于工作区内，拒绝在此操作"; reason=("workspace_marker:" + $p) }
-        }
-    }
+    # 2.1.11：**删掉"任意层命中 marker 即拒"**（原 foreach $parts 那段）。
+    # 产品目录"在一个叫 ScriptSpace 的目录下面" ≠ "候选根就是工作区"。
+    # 危险的是把工作区根当成运行根去枚举/删除，不是路径里出现过 workspace 字样。
+    # 命中 marker 只做**只读提示**（pathHasWorkspaceName），不参与拒绝。
+    # 与 src/maintenance.py 的 guard_run_root 保持同一判定顺序。
+    $hasWsName = Test-PathHasWorkspaceName $norm
 
     $ws = Test-LooksLikeWorkspace $norm
     if ($ws.looked) {
         return @{ ok=$false; code="UNSAFE_RUN_ROOT"
                   message="候选根像工作区根（有多个非产品项目目录），拒绝在此操作"
-                  reason=("workspace_dirs:" + ($ws.suspects -join ",")) }
+                  reason=("workspace_dirs:" + ($ws.suspects -join ","))
+                  pathHasWorkspaceName=$hasWsName }
     }
 
     if (Test-ChainReparse $norm) {
-        return @{ ok=$false; code="UNSAFE_RUN_ROOT"; message="候选根路径含链接/重解析点，归属不明，拒绝"; reason="reparse_point" }
+        return @{ ok=$false; code="UNSAFE_RUN_ROOT"; message="候选根路径含链接/重解析点，归属不明，拒绝"; reason="reparse_point"; pathHasWorkspaceName=$hasWsName }
     }
 
-    return @{ ok=$true; code=""; message=""; reason="" }
+    return @{ ok=$true; code=""; message=""; reason=""; pathHasWorkspaceName=$hasWsName }
 }
 
 function Get-VersionDirScan([string]$root) {

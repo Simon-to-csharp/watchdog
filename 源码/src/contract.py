@@ -396,6 +396,10 @@ SCHEMAS = {
                                             "wrapper-strip=剥掉内层 DSH看门狗 包装层后推出；"
                                             "explicit=调用方显式指定。与 runRoot 同一次计算产出。"),
         "note": _s("string"),
+        # 2.1.11：路径里是否出现过"像工作区"的目录名。**只做诊断提示，不参与拒绝**。
+        "pathHasWorkspaceName": _s("boolean",
+                                   description="路径中是否出现 ScriptSpace/workspace 等目录名；"
+                                               "仅用于排查，不表示该根不安全"),
     }, ["deleted", "bytesFreed"]),
     "CleanupData": _obj({
         "scopes": _obj({"logs": _ref("CleanupScopeResult"),

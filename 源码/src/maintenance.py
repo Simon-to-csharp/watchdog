@@ -246,6 +246,19 @@ def _chain_has_reparse(path: str) -> bool:
     return False
 
 
+def _path_has_workspace_name(path: str) -> bool:
+    """路径里是否出现"像工作区"的目录名。**只用于诊断提示，绝不用于拒绝**（2.1.11）。
+
+    2.1.11 之前这条被当成硬拒条件，导致装在 ScriptSpace\\26-DSH看门狗 下的
+    正规产品目录被判"位于工作区内"，清理与升级全部被拦（误杀）。
+    """
+    try:
+        parts = [p for p in os.path.normpath(os.path.abspath(path)).split(os.sep) if p]
+    except (OSError, ValueError):
+        return False
+    return any(p in _WORKSPACE_MARKERS for p in parts)
+
+
 def _looks_like_workspace(root: str) -> tuple:
     """判定候选根是否像"工作区根"。返回 (是否工作区, 疑点目录名列表)。
 
@@ -304,24 +317,25 @@ def guard_run_root(root: str) -> dict:
                 "message": "候选根是 %LOCALAPPDATA%，拒绝在此操作",
                 "details": {"root": norm, "reason": "localappdata"}}
 
-    for part in parts:
-        if part in _WORKSPACE_MARKERS:
-            return {"ok": False, "code": errors.UNSAFE_RUN_ROOT,
-                    "message": "候选根位于工作区内，拒绝在此操作",
-                    "details": {"root": norm, "reason": "workspace_marker", "marker": part}}
-
+    # 2.1.11：**删掉"任意层命中 marker 即拒"**。
+    # 产品目录"在一个叫 ScriptSpace 的目录下面" ≠ "候选根就是工作区"。
+    # 危险的是把工作区根当成运行根去枚举/删除，不是路径里出现过 workspace 字样。
+    # 命中 marker 只做**只读提示**（pathHasWorkspaceName），不参与拒绝。
     looks, suspects = _looks_like_workspace(norm)
     if looks:
         return {"ok": False, "code": errors.UNSAFE_RUN_ROOT,
                 "message": "候选根像工作区根（有多个非产品项目目录），拒绝在此操作",
-                "details": {"root": norm, "reason": "workspace_dirs", "suspects": suspects}}
+                "details": {"root": norm, "reason": "workspace_dirs", "suspects": suspects,
+                            "pathHasWorkspaceName": _path_has_workspace_name(norm)}}
 
     if _chain_has_reparse(norm):
         return {"ok": False, "code": errors.UNSAFE_RUN_ROOT,
                 "message": "候选根路径含链接/重解析点，归属不明，拒绝",
                 "details": {"root": norm, "reason": "reparse_point"}}
 
-    return {"ok": True, "code": "", "message": "", "details": {"root": norm}}
+    return {"ok": True, "code": "", "message": "",
+            "details": {"root": norm,
+                        "pathHasWorkspaceName": _path_has_workspace_name(norm)}}
 
 
 def scan_version_dirs(root: str) -> dict:
@@ -481,6 +495,7 @@ def _scan_old_versions() -> dict:
     resolved_by = detail["resolvedBy"]
     result = {"ok": False, "code": "", "message": "", "runRoot": root,
               "runRootResolvedBy": resolved_by,
+              "pathHasWorkspaceName": _path_has_workspace_name(root),
               "doomed": [], "skipped": [], "kept": [], "guard": {}}
 
     # 护栏 1：危险根
@@ -589,12 +604,14 @@ def _run_scope(scope: str, days: int, dry_run: bool) -> dict:
                 return {"deleted": 0, "bytesFreed": 0, "skipped": [],
                         "removed": [], "kept": [], "runRoot": root,
                         "runRootResolvedBy": res.get("runRootResolvedBy") or "",
+                        "pathHasWorkspaceName": bool(res.get("pathHasWorkspaceName")),
                         "note": "此运行根没有直属版本目录，已跳过旧版本清理，未向父级搜索"}
             # 危险根 / 缺 exe / 读取失败：拒绝执行，写进 skipped 并让 note 说明
             return {"deleted": 0, "bytesFreed": 0,
                     "skipped": [{"path": "(runRoot)", "reason": code}],
                     "removed": [], "kept": [], "runRoot": root,
                     "runRootResolvedBy": res.get("runRootResolvedBy") or "",
+                    "pathHasWorkspaceName": bool(res.get("pathHasWorkspaceName")),
                     "note": "%s：%s" % (code, res["message"])}
         deleted = 0
         bytes_freed = 0
@@ -624,7 +641,8 @@ def _run_scope(scope: str, days: int, dry_run: bool) -> dict:
         out = {"deleted": deleted, "bytesFreed": bytes_freed,
                "skipped": skipped, "removed": removed, "kept": res["kept"],
                "runRoot": root,
-               "runRootResolvedBy": res.get("runRootResolvedBy") or ""}
+               "runRootResolvedBy": res.get("runRootResolvedBy") or "",
+               "pathHasWorkspaceName": bool(res.get("pathHasWorkspaceName"))}
         if not res["doomed"] and not skipped:
             out["note"] = "没有可清理的旧版本目录（已保留当前与上一个）"
         return out

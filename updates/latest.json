@@ -1,8 +1,8 @@
 {
-  "version": "2.1.10",
-  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.10/DSH-Watchdog_V2.1.10.zip",
-  "sha256": "3159f4d0de89d726beb23f59ae541d0d40b25ac0de097c7c84fe96be72e0e676",
-  "size": 31992821,
-  "notes": "清理响应增加 runRootResolvedBy（version-dir-parent / wrapper-strip / explicit），便于定位根是怎么算出来的。",
+  "version": "2.1.11",
+  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.11/DSH-Watchdog_V2.1.11.zip",
+  "sha256": "6dbdb579b9cc52050158ca20a4bbb85c08e3349dc9ea37ebb9a76dd6ce19cbd2",
+  "size": 31997909,
+  "notes": "修工作区护栏误杀：不再因路径里出现 workspace 字样就拒绝；改按结构判定（根内≥2个非产品项目才拒），并给 pathHasWorkspaceName 只读提示。",
   "minVersion": "2.0.12"
 }
