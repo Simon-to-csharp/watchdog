@@ -1,8 +1,8 @@
 {
-  "version": "2.1.1",
-  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.1/DSH-Watchdog_V2.1.1.zip",
-  "sha256": "0ccddba2f1e30d3cc02478789434899b95c49bbcd5dd92ee5cec5e6dc9324b6e",
-  "size": 32114032,
-  "notes": "修正更新清单地址（占位 OWNER 换成真实仓库属主），客户端现在能真正连上本仓库检查更新。",
+  "version": "2.1.2",
+  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.2/DSH-Watchdog_V2.1.2.zip",
+  "sha256": "0e25acd0dd8e56b858b3c383094fa4ba97d93035f3c1c15c5c209425cfb123d7",
+  "size": 32114672,
+  "notes": "使用说明更新：两个复制按钮的用途、检查更新与升级三步说明。",
   "minVersion": "2.0.12"
 }
