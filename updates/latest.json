@@ -1,8 +1,8 @@
 {
-  "version": "2.1.12",
-  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.12/DSH-Watchdog_V2.1.12.zip",
-  "sha256": "c29fd1f463d7940dcc16eb440fe185b2897ca203a4b4e8feac9db8e9fbf37082",
-  "size": 32000163,
-  "notes": "升级脚本可靠性：全程面包屑日志与终态记录、独立进程启动避免连带终止、停机后解压失败自动回滚启动旧版本。",
+  "version": "2.1.13",
+  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.13/DSH-Watchdog_V2.1.13.zip",
+  "sha256": "c5fc0fced50e4e3627c8b1b6b2c6f47a48cb70a50080f9f855980b020f959db9",
+  "size": 32160784,
+  "notes": "验证 2.1.12 的升级可靠化：阶段面包屑与终态日志在本次升级中生效。",
   "minVersion": "2.0.12"
 }
