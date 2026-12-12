@@ -122,6 +122,25 @@ AI 在使用看门狗过程中，可主动提出「可沉淀的协作规则」�
 - 只用 `peek`。未指定收件人的留言要靠 `claim(includeUnassigned:true)`。
 - `claim` 后漏 `ack`。消息会停在 `claimed` 直到租约过期。
 - 取会话事件：先带 `sinceSeq` 取增量（增量通常不会被截断）；首次或要复盘再显式放大 `maxBytes`。默认只给最近 50 条 / 64KB，`truncated=true` 时按 `nextSinceSeq` 继续翻；要全量就传 `maxBytes=0`。`afterSeq` 已废弃。
+
+  三种取法（照抄改 `<sid>` 即可，别在轮询里用第三种）：
+
+  ```bash
+  # ① 日常轮询（最省）：只取上次之后的新记录
+  curl -s -H "X-Wb-Session-Id: $DSH_SESSION_ID" \
+    "http://127.0.0.1:7790/v2/session/events?dshSessionId=<sid>&sinceSeq=<上一轮返回的 nextSinceSeq>"
+
+  # ② 第一次接上一个会话（不知道游标）：不传参，默认最多 50 条 / 64KB
+  curl -s -H "X-Wb-Session-Id: $DSH_SESSION_ID" \
+    "http://127.0.0.1:7790/v2/session/events?dshSessionId=<sid>"
+  # 若返回 "truncated": true，就用返回的 nextSinceSeq 再按 ① 翻下一页
+
+  # ③ 复盘/导出/核对历史：显式要全量（长会话可能是十几 MB，别用在轮询里）
+  curl -s -H "X-Wb-Session-Id: $DSH_SESSION_ID" \
+    "http://127.0.0.1:7790/v2/session/events?dshSessionId=<sid>&maxBytes=0"
+  ```
+
+  什么时候用哪种：**等对方回复 → ①**；**刚接上一个陌生会话 → ②**；**只有复盘、导出、核对历史才用 ③**。拿不准就先跑 ②，看到 `truncated` 再翻。
 - 控制台直接发送非 UTF-8 中文。把 JSON 写成 UTF-8 文件并用 `--data-binary`。
 - 自检失败后继续投递。必须停下并报告错误码原文。
 

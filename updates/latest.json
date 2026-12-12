@@ -1,8 +1,8 @@
 {
-  "version": "2.1.17",
-  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.17/DSH-Watchdog_V2.1.17.zip",
-  "sha256": "aaabc31eb9d9d2f0c1f8f8716b9666e9214589db90cdd22f53a8fca78b7c2d16",
-  "size": 32018020,
-  "notes": "会话用量观测（session_usage，schema 4→5）+ 软提醒（3000 条/6MiB、5000 条/10MiB，每阶段一次）+ 协作规则补录（何时该新开会话、交接摘要、规则须用户点头）。",
+  "version": "2.1.18",
+  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.18/DSH-Watchdog_V2.1.18.zip",
+  "sha256": "4c382b22e2fc1d163b27a88bba9c24ad74779e619baf505ce1a59a6c99ec6d6b",
+  "size": 32020165,
+  "notes": "审查修复：安装器句柄泄漏、会话用量 observe 并发事务、删死代码；提示词补三种取消息的 curl 例子（默认 / 增量 / 全量及适用场景）。",
   "minVersion": "2.0.12"
 }

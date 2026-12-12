@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 import time
 import uuid
 
@@ -548,18 +549,29 @@ def init_db(conn: sqlite3.Connection, db_path: str | None = None) -> None:
 
 
 class _Tx:
+    # 2.1.18：本仓库所有 Store 共享单个 sqlite 连接（check_same_thread=False），
+    # 连接级事务不能跨线程并发——两个线程同时 BEGIN IMMEDIATE 会报
+    # "cannot start a transaction within a transaction"。用类级锁把事务段串行化：
+    # observe 的读-改-写由此获得原子性，非事务的 autocommit 单语句不受影响。
+    _lock = threading.Lock()
+
     def __init__(self, conn: sqlite3.Connection):
         self.conn = conn
 
     def __enter__(self):
-        self.conn.execute("BEGIN IMMEDIATE")
+        self._lock.acquire()
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+        except Exception:
+            self._lock.release()
+            raise
         return self.conn
 
     def __exit__(self, et, ev, tb):
-        if et is None:
-            self.conn.execute("COMMIT")
-        else:
-            self.conn.execute("ROLLBACK")
+        try:
+            self.conn.execute("COMMIT" if et is None else "ROLLBACK")
+        finally:
+            self._lock.release()
         return False
 
 

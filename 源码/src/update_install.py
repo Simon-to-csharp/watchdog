@@ -180,6 +180,12 @@ def install(zip_path: str, version: str) -> dict:
                      mode=mode, reason=type(exc).__name__)
 
     if _proc is None:
+        # 2.1.18：全档失败也要关掉父进程侧日志句柄，不留泄漏
+        if out_fh is not None:
+            try:
+                out_fh.close()
+            except OSError:
+                pass
         with _guard:
             _state.update({"state": "failed", "finishedAt": int(time.time() * 1000),
                            "spawn": "",
@@ -189,6 +195,14 @@ def install(zip_path: str, version: str) -> dict:
                               {"reason": "spawn_all_failed",
                                "attempts": spawn_errors,
                                "nextAction": "run_upgrade_script_manually"})
+
+    # 2.1.18（审查-2.1.16手写改动.md 中1）：Popen 成功后父进程立即关闭日志句柄。
+    # 子进程在 CreateProcess 时已继承自己的句柄副本，父进程继续持有只会：
+    #   a) 每次 install 泄漏一个 fd；b) Windows 上写句柄未关闭会阻止日志文件被改名/删除。
+    try:
+        out_fh.close()
+    except OSError:
+        pass
 
     with _guard:
         _state.update({"spawn": spawn_used,

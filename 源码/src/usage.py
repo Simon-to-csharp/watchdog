@@ -29,12 +29,8 @@ STAGE1_BYTES = 6 * 1024 * 1024        # 6 MiB = 6,291,456 bytes
 STAGE2_EVENTS = 5000
 STAGE2_BYTES = 10 * 1024 * 1024       # 10 MiB = 10,485,760 bytes
 
-STAGE_TEXT = {
-    1: "会话已积累较多记录（事件 {n}，观测 {size}）；新议题可另开会话。"
-       "这是观测提醒，不代表模型上下文已满。",
-    2: "会话记录已较多（事件 {n}，观测 {size}）；这是观测提醒，不代表模型上下文已满。"
-       "新议题可另开会话（另开会话不会清除旧会话上下文）。",
-}
+# 提醒文案唯一实现在 ui_app.py::_usage_toast 与随包提示词（审查-2.1.16手写改动.md 低6：
+# 原本三处文案并存，本版删掉这里的死代码副本，改文案只改 ui_app 一处）。
 
 
 def record_bytes(event: dict) -> int:
@@ -62,63 +58,66 @@ def observe(store, instance_id: str, dsh_session_id: str, events: list,
     coverage：本轮观测覆盖标记（complete/partial/unavailable）。
 
     只在事件 seq > 已推进的 observed_through_seq 时累计（防同一页重复拉取重复计数）。
-    返回 (row, crossed_stage)：crossed_stage 为本轮新跨越的阶段（0=未跨越）。
+    2.1.18（审查-2.1.16手写改动.md 中2）：读-改-写整体包进 BEGIN IMMEDIATE 事务，
+    两路并发 observe 同一会话不再互相覆盖丢计数；返回 (row, crossedStage)。
     """
-    prev = store.usage_get(instance_id, dsh_session_id) or {}
-    through = prev.get("observed_through_seq")
-    n_new = 0
-    bytes_new = 0
-    max_seq = through
-    first_seq = None
-    last_seq = None
-    first_at = None
-    last_at = None
-    turn_seqs = set()
-    for ev in events or []:
-        if not isinstance(ev, dict):
-            continue
-        seq = ev.get("seq")
-        if not isinstance(seq, int):
-            continue  # 无 seq 无法去重，不累计（宁少勿重）
-        if through is not None and seq <= through:
-            continue  # 已观测过的区间，跳过
-        if first_seq is None or seq < first_seq:
-            first_seq = seq
-            first_at = ev.get("time")
-        if last_seq is None or seq > last_seq:
-            last_seq = seq
-            last_at = ev.get("time")
-        n_new += 1
-        bytes_new += record_bytes(ev)
-        if ev.get("type") == "turn/start":
-            turn_seqs.add(seq)
-        if max_seq is None or seq > max_seq:
-            max_seq = seq
+    with store.tx():
+        prev = store.usage_get(instance_id, dsh_session_id) or {}
+        through = prev.get("observed_through_seq")
+        n_new = 0
+        bytes_new = 0
+        max_seq = through
+        first_seq = None
+        last_seq = None
+        first_at = None
+        last_at = None
+        turn_seqs = set()
+        for ev in events or []:
+            if not isinstance(ev, dict):
+                continue
+            seq = ev.get("seq")
+            if not isinstance(seq, int):
+                continue  # 无 seq 无法去重，不累计（宁少勿重）
+            if through is not None and seq <= through:
+                continue  # 已观测过的区间，跳过
+            if first_seq is None or seq < first_seq:
+                first_seq = seq
+                first_at = ev.get("time")
+            if last_seq is None or seq > last_seq:
+                last_seq = seq
+                last_at = ev.get("time")
+            n_new += 1
+            bytes_new += record_bytes(ev)
+            if ev.get("type") == "turn/start":
+                turn_seqs.add(seq)
+            if max_seq is None or seq > max_seq:
+                max_seq = seq
 
-    n_total = int(prev.get("observed_event_count") or 0) + n_new
-    b_total = int(prev.get("observed_payload_bytes") or 0) + bytes_new
-    t_total = int(prev.get("observed_turn_count") or 0) + len(turn_seqs)
-    cov = coverage if coverage in ("complete", "partial", "unavailable") else "partial"
-    row = store.usage_upsert(instance_id, dsh_session_id, {
-        "observed_through_seq": max_seq,
-        "observed_event_count": n_total,
-        "observed_payload_bytes": b_total,
-        "observed_turn_count": t_total,
-        "first_event_at": first_at,
-        "last_event_at": last_at,
-        "last_observed_at": _now(),
-        "coverage": cov,
-        "measurement_version": MEASUREMENT_VERSION,
-        "warning_stage": int(prev.get("warning_stage") or 0),
-    })
+        n_total = int(prev.get("observed_event_count") or 0) + n_new
+        b_total = int(prev.get("observed_payload_bytes") or 0) + bytes_new
+        t_total = int(prev.get("observed_turn_count") or 0) + len(turn_seqs)
+        cov = coverage if coverage in ("complete", "partial", "unavailable") else "partial"
+        row = store.usage_upsert(instance_id, dsh_session_id, {
+            "observed_through_seq": max_seq,
+            "observed_event_count": n_total,
+            "observed_payload_bytes": b_total,
+            "observed_turn_count": t_total,
+            "first_event_at": first_at,
+            "last_event_at": last_at,
+            "last_observed_at": _now(),
+            "coverage": cov,
+            "measurement_version": MEASUREMENT_VERSION,
+            "warning_stage": int(prev.get("warning_stage") or 0),
+        })
 
-    crossed = 0
-    stage = stage_for(n_total, b_total)
-    cur_stage = int(prev.get("warning_stage") or 0)
-    if stage > cur_stage:
-        crossed = stage
-        store.usage_set_warning_stage(instance_id, dsh_session_id, stage)
-        row = store.usage_get(instance_id, dsh_session_id) or row
+        crossed = 0
+        stage = stage_for(n_total, b_total)
+        cur_stage = int(prev.get("warning_stage") or 0)
+        if stage > cur_stage:
+            crossed = stage
+            store.usage_set_warning_stage(instance_id, dsh_session_id, stage)
+            row = store.usage_get(instance_id, dsh_session_id) or row
+
     if crossed:
         logx.log("usage.stage", "会话用量阶段跨越", sid=dsh_session_id,
                  instance=instance_id, stage=stage, events=n_total, bytes=b_total)
