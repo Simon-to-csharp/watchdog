@@ -1,8 +1,8 @@
 {
-  "version": "2.1.18",
-  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.18/DSH-Watchdog_V2.1.18.zip",
-  "sha256": "4c382b22e2fc1d163b27a88bba9c24ad74779e619baf505ce1a59a6c99ec6d6b",
-  "size": 32020165,
-  "notes": "审查修复：安装器句柄泄漏、会话用量 observe 并发事务、删死代码；提示词补三种取消息的 curl 例子（默认 / 增量 / 全量及适用场景）。",
+  "version": "2.1.19",
+  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.19/DSH-Watchdog_V2.1.19.zip",
+  "sha256": "a76e397572a08db2783fc1ae59b7cb779a518f83a8f7f9618665aba253582bb6",
+  "size": 32026624,
+  "notes": "清理修复：补回缺失函数，四个清理项恢复；旧备份目录改为只报告不删除；升级包缓存只删 zip、保留安装日志。升级加固：启动档 CREATE_NO_WINDOW 优先；停机目标按 runtime.json 的 pid 对齐；升级脚本加 Job 诊断。",
   "minVersion": "2.0.12"
 }
