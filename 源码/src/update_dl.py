@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import socket
 import ssl
 import threading
 import time
@@ -29,6 +30,10 @@ import urllib.request
 from . import errors, logx
 from . import update_check as uc
 from . import update_proxy as up
+
+# 2.1.21：总耗时硬上限兜底（秒）。极慢但不断流的下载最多拖到这里，
+# 超限判 download_*_too_slow（可换源），防止把下载拖到天荒地老。
+DOWNLOAD_HARD_CAP_SEC = 30 * 60.0
 
 # 同一目标的下载互斥：重复点击"下载并校验"不会起两个流
 _locks: dict = {}
@@ -124,23 +129,27 @@ def _attempt(source: str, url: str, part: str, expect_size: int, key: str,
         "User-Agent": "DSH-Watchdog/%s (+local update download)" % uc.CURRENT_VERSION,
         "Accept": "application/octet-stream",
     })
-    # 总时限（不是单次 socket 操作超时）：urllib 的 timeout= 只管一次 connect/read，
-    # 代理挂住时每次 read 都能"勉强不超时"，总时长会被拖到几十秒（实测 82.9 秒）。
-    deadline = time.monotonic() + float(timeout)
+    # 2.1.21 超时语义：从「总耗时上限」改为「无数据停滞超时」——
+    # 只要还在收到数据就不算超时；连续 timeout 秒没收到任何字节才判失败。
+    # （旧实现是整体 deadline，32MB/60s 需要稳定 546KB/s，慢网必失败：
+    #  现网 2.1.20 连续两次 download_mirror_timeout，而 2.1.19 用 2 分 41 秒成功。）
+    idle_timeout = float(timeout)
+    hard_deadline = time.monotonic() + DOWNLOAD_HARD_CAP_SEC
 
-    def over_time() -> bool:
-        return time.monotonic() > deadline
+    def too_slow() -> bool:
+        return time.monotonic() > hard_deadline
+
+    def _hard_cap_error():
+        return uc._unavailable("download_%s_too_slow" % source,
+                               hardCapSec=DOWNLOAD_HARD_CAP_SEC, source=source)
 
     try:
-        with opener.open(req, timeout=max(0.5, min(timeout, deadline - time.monotonic()))) as resp:
+        # 连接/首字节阶段仍受 opener.open 的 timeout 约束（等首响应）。
+        with opener.open(req, timeout=max(0.5, idle_timeout)) as resp:
             # 重定向落点同样要过白名单（镜像时不额外放行未知主机）
             uc.check_url(resp.geturl(), allow_asset=True)
-            # 把剩余总预算压到 socket 上，让单次 read 也受总时限约束
-            try:
-                sock = resp.fp.raw._sock  # type: ignore[attr-defined]
-                sock.settimeout(max(0.5, deadline - time.monotonic()))
-            except Exception:  # noqa: BLE001 拿不到底层 socket 就靠下面的显式检查
-                pass
+            # 2.1.21：不再把剩余总预算压到 socket 上（旧逻辑会让单次 read
+            # 被硬卡）；timeout 只作为单次读的上限即可。
             # 服务端声明的长度若与清单不符，立刻放弃：镜像经常"200 但只给几 KB"，
             # 傻等它慢慢吐到超时纯属浪费用户时间。
             declared = resp.headers.get("Content-Length")
@@ -153,15 +162,21 @@ def _attempt(source: str, url: str, part: str, expect_size: int, key: str,
                 except ValueError:
                     pass
             with open(part, "wb") as fh:
+                # 每收到一次 chunk 就重置「下一次允许的最晚时间」；
+                # 到点还没收到数据才判停滞超时。
+                next_deadline = time.monotonic() + idle_timeout
                 while True:
                     if cancel is not None and cancel.is_set():
                         raise _cancelled()
-                    if over_time():
+                    if too_slow():
+                        raise _hard_cap_error()
+                    if time.monotonic() > next_deadline:
                         raise uc._unavailable("download_%s_timeout" % source,
-                                              timeoutSec=timeout, source=source)
+                                              timeoutSec=idle_timeout, source=source)
                     chunk = resp.read(64 * 1024)
                     if not chunk:
                         break
+                    next_deadline = time.monotonic() + idle_timeout
                     written += len(chunk)
                     if expect_size and written > expect_size:
                         raise uc._invalid("size_exceeded_" + source, expected=expect_size)
@@ -177,6 +192,12 @@ def _attempt(source: str, url: str, part: str, expect_size: int, key: str,
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         if isinstance(exc, _Cancelled):
             raise
+        # 2.1.21：单次 read 的 socket 超时（停滞超时）在这里落地为
+        # download_%s_timeout——服务端超过 timeout 秒没吐任何字节，read 会抛
+        # socket.timeout，与旧语义同名同 details 结构；其余网络异常仍按 network 报。
+        if isinstance(exc, socket.timeout):
+            raise uc._unavailable("download_%s_timeout" % source,
+                                  timeoutSec=idle_timeout, source=source)
         raise uc._unavailable("download_%s_network" % source,
                               reason=type(exc).__name__, source=source)
     return {"bytes": written, "sha256": digest.hexdigest()}
