@@ -1,8 +1,8 @@
 {
-  "version": "2.1.19",
-  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.19/DSH-Watchdog_V2.1.19.zip",
-  "sha256": "a76e397572a08db2783fc1ae59b7cb779a518f83a8f7f9618665aba253582bb6",
-  "size": 32026624,
-  "notes": "清理修复：补回缺失函数，四个清理项恢复；旧备份目录改为只报告不删除；升级包缓存只删 zip、保留安装日志。升级加固：启动档 CREATE_NO_WINDOW 优先；停机目标按 runtime.json 的 pid 对齐；升级脚本加 Job 诊断。",
+  "version": "2.1.20",
+  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.20/DSH-Watchdog_V2.1.20.zip",
+  "sha256": "542687163d0e6b2a79ea29f5599483b6e069e991344fca0cac1ad5f4621e102c",
+  "size": 32029571,
+  "notes": "修复升级状态线程的 %d TypeError（不再谎报失败或卡在安装中）；prompts 接口 onboarding 补齐 reason/action/promptUrl；OpenAPI 补 events 的 413 EVENT_TOO_LARGE 契约；两份提示词补三条易误判说明（默认尾部窗口、truncatedBy 真实语义、fields 不作用于 records）。",
   "minVersion": "2.0.12"
 }
