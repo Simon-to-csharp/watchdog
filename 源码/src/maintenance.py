@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
+import stat as _stat_mod
 import time
 
 from . import errors, logx, paths
@@ -32,6 +34,10 @@ MAX_LOG_RETENTION_DAYS = 365
 # 数据目录里**永远不许删**的东西（防御性白名单，即使有人传了怪参数）
 PROTECTED_NAMES = ("watchdog.db", "watchdog.db-wal", "watchdog.db-shm",
                    "auth.json", "owner.key", "runtime.json")
+
+import fnmatch
+
+_PROTECTED_LOWER = frozenset(n.lower() for n in PROTECTED_NAMES)
 
 LOG_NAME_RE = re.compile(r"^watchdog-(\d{4})-(\d{2})-(\d{2})\.log$")
 
@@ -531,6 +537,12 @@ def _scan_old_versions() -> dict:
         if name in keep_names:
             kept.append(name)
             continue
+        # 2.1.19：缺真实 exe 的版本目录不进 doomed（军师方案 §oldVersions：
+        # 真实 exe 是删除候选的必须证据）。guard_installed 只拦"全缺"，
+        # 这里逐目录补判据。
+        if not entry.get("hasExe"):
+            skipped.append({"path": name, "reason": "exe_missing"})
+            continue
         # 护栏 4：运行中的目录绝不删
         exe_low = (entry.get("exePath") or "").lower()
         if exe_low and exe_low in running:
@@ -572,6 +584,143 @@ def _has_any_reparse_inside(root: str, limit: int = 2000) -> bool:
     return False
 
 
+# ---------------------------------------------------------------- 2.1.19：补回三个缺失函数
+# 根因：2.1.18 的 _run_scope 调了 _scan_logs / _scan_flat / _remove，
+# 但整个 src/ 里没有定义，logs / updates / upgradeBackups / legacyBackups
+# 四个 scope 全部 NameError。按军师方案 §问题4 的契约补齐。
+
+def _scan_logs(days: int) -> tuple:
+    """扫 data_dir/logs 直属的过期日志。
+
+    返回 (doomed, skipped)：doomed 每项 (full_path, display_name, size_bytes)；
+    skipped 每项 {"path", "reason"}。只扫直属文件，文件名必须完整匹配
+    watchdog-YYYY-MM-DD.log；跳过当天日志、名字不匹配、目录、链接/重解析点、
+    stat 失败、日期解析失败项。目录不存在返回两个空结果，不抛错。
+    """
+    try:
+        days = int(days)
+    except (TypeError, ValueError):
+        days = DEFAULT_LOG_RETENTION_DAYS
+    days = max(MIN_LOG_RETENTION_DAYS, min(MAX_LOG_RETENTION_DAYS, days))
+
+    doomed, skipped = [], []
+    root = logs_dir()
+    try:
+        names = os.listdir(root)
+    except OSError as exc:
+        return [], [{"path": root, "reason": type(exc).__name__}]
+
+    norm_root = _norm_cmp(root)
+    today = time.strftime("%Y-%m-%d", time.localtime())
+    cutoff = time.strftime("%Y-%m-%d",
+                           time.localtime(time.time() - days * 86400))
+    for name in names:
+        full = os.path.join(root, name)
+        m = LOG_NAME_RE.match(name)
+        if not m:
+            # 非日志命名的条目不属于本 scope，与 logx.cleanup 一致：静默跳过
+            continue
+        day_str = "%s-%s-%s" % (m.group(1), m.group(2), m.group(3))
+        if day_str >= today:
+            continue                      # 今天（及未来日期）不删
+        if day_str >= cutoff:
+            continue                      # 保留期内
+        # 父目录身份复核：必须仍是 data_dir 下直属 logs
+        try:
+            if _norm_cmp(os.path.dirname(os.path.abspath(full))) != norm_root:
+                skipped.append({"path": name, "reason": "identity_changed"})
+                continue
+        except (OSError, ValueError):
+            skipped.append({"path": name, "reason": "identity_changed"})
+            continue
+        if _has_reparse_point(full):
+            skipped.append({"path": name, "reason": "reparse_point"})
+            continue
+        try:
+            st = os.lstat(full)
+            if _stat_mod.S_ISDIR(st.st_mode):
+                skipped.append({"path": name, "reason": "is_dir"})
+                continue
+            size = st.st_size
+        except OSError as exc:
+            skipped.append({"path": name, "reason": type(exc).__name__})
+            continue
+        doomed.append((full, name, size))
+    return doomed, skipped
+
+
+def _scan_flat(root: str) -> tuple:
+    """枚举 root 直属条目（不递归）。
+
+    返回 (doomed, skipped)：doomed 每项 (full_path, display_name, size_bytes, kind)，
+    kind 只允许 "file" / "dir"。链接/junction/重解析点/stat 失败全部跳过；
+    根不存在/不可读时返回 ([], [{"path": root, "reason": ...}])。
+    """
+    doomed, skipped = [], []
+    if not root:
+        return [], [{"path": "", "reason": "empty_root"}]
+    try:
+        names = sorted(os.listdir(root))
+    except OSError as exc:
+        return [], [{"path": root, "reason": type(exc).__name__}]
+
+    norm_root = _norm_cmp(root)
+    for name in names:
+        full = os.path.join(root, name)
+        try:
+            if _norm_cmp(os.path.dirname(os.path.abspath(full))) != norm_root:
+                skipped.append({"path": name, "reason": "identity_changed"})
+                continue
+        except (OSError, ValueError):
+            skipped.append({"path": name, "reason": "identity_changed"})
+            continue
+        if _has_reparse_point(full):
+            skipped.append({"path": name, "reason": "reparse_point"})
+            continue
+        try:
+            st = os.lstat(full)
+        except OSError as exc:
+            skipped.append({"path": name, "reason": type(exc).__name__})
+            continue
+        if _stat_mod.S_ISDIR(st.st_mode):
+            try:
+                dsize = _tree_size(full)
+            except OSError:
+                dsize = 0
+            doomed.append((full, name, dsize, "dir"))
+        elif _stat_mod.S_ISREG(st.st_mode):
+            doomed.append((full, name, st.st_size, "file"))
+        else:
+            skipped.append({"path": name, "reason": "unsupported_type"})
+    return doomed, skipped
+
+
+def _remove(full: str, kind: str) -> None:
+    """删除一个已扫描条目。
+
+    kind=file 只删文件；kind=dir 只删目录树；未知 kind 抛参数错误，不许猜类型。
+    删除前复核：目标身份仍是扫描时的类型，且从父目录向上到卷根无任何
+    重解析点（父目录身份由 _scan_flat 与调用方双层把关，这里拦链接/换挂载）。
+    """
+    if kind == "file":
+        if os.path.islink(full) or not os.path.isfile(full):
+            raise errors.invalid("目标已不是普通文件", field="target", got=full)
+        if _chain_has_reparse(os.path.dirname(os.path.abspath(full))):
+            raise errors.invalid("目标父目录含重解析点，拒绝删除",
+                                 field="target", got=full)
+        os.remove(full)
+    elif kind == "dir":
+        if os.path.islink(full) or not os.path.isdir(full):
+            raise errors.invalid("目标已不是普通目录", field="target", got=full)
+        if _has_reparse_point(full) or _chain_has_reparse(
+                os.path.dirname(os.path.abspath(full))):
+            raise errors.invalid("目标或其父目录含重解析点，拒绝删除",
+                                 field="target", got=full)
+        shutil.rmtree(full)
+    else:
+        raise errors.invalid("未知 kind，拒绝删除", field="kind", got=str(kind))
+
+
 def _run_scope(scope: str, days: int, dry_run: bool) -> dict:
     """执行一个 scope，返回 {deleted, bytesFreed, skipped, items?}。"""
     deleted = 0
@@ -586,9 +735,13 @@ def _run_scope(scope: str, days: int, dry_run: bool) -> dict:
                 bytes_freed += size
                 continue
             try:
-                os.remove(full)
+                _remove(full, "file")
                 deleted += 1
                 bytes_freed += size
+            except errors.AppError as exc:
+                # 2.1.19 第二轮：身份复核失败抛 AppError，逐项记 skipped 不整体失败
+                skipped.append({"path": name, "reason": exc.code,
+                                "message": exc.message})
             except OSError as exc:
                 skipped.append({"path": name, "reason": type(exc).__name__})
         return {"deleted": deleted, "bytesFreed": bytes_freed, "skipped": skipped}
@@ -636,6 +789,9 @@ def _run_scope(scope: str, days: int, dry_run: bool) -> dict:
                 deleted += 1
                 bytes_freed += size
                 removed.append({"name": name, "bytes": size})
+            except errors.AppError as exc:
+                skipped.append({"path": name, "reason": exc.code,
+                                "message": exc.message})
             except OSError as exc:
                 skipped.append({"path": name, "reason": type(exc).__name__})
         out = {"deleted": deleted, "bytesFreed": bytes_freed,
@@ -648,24 +804,104 @@ def _run_scope(scope: str, days: int, dry_run: bool) -> dict:
         return out
 
     if scope == "legacyBackups":
-        # 2.1.6 / C：软件根下的旧 升级备份\。找不到就跳过（不扫盘、不报错）。
+        # 2.1.19 / 军师方案A：下线删除能力，只报告不删除。
+        # 向上 4 层探测（legacy_backup_dir）仅用于展示，绝不驱动 _remove。
         legacy = legacy_backup_dir()
         if not legacy:
             return {"deleted": 0, "bytesFreed": 0, "skipped": [],
-                    "note": "未发现旧备份目录（跳过）"}
-        root = legacy
-    else:
-        root = updates_dir() if scope == "updates" else upgrade_backups_dir()
+                    "removed": [], "items": [],
+                    "note": "未发现旧备份目录（跳过）",
+                    "policy": "只报告不删除，需要用户手工处理"}
+        try:
+            names = sorted(os.listdir(legacy))
+        except OSError as exc:
+            return {"deleted": 0, "bytesFreed": 0,
+                    "skipped": [{"path": legacy,
+                                 "reason": type(exc).__name__}],
+                    "removed": [], "items": [], "exists": True,
+                    "note": "旧备份目录不可读（%s）：只报告不删除"
+                            % type(exc).__name__,
+                    "policy": "只报告不删除，需要用户手工处理"}
+        items, total = [], 0
+        for name in names:
+            full = os.path.join(legacy, name)
+            try:
+                st = os.lstat(full)
+                if _stat_mod.S_ISDIR(st.st_mode):
+                    kind = "dir"
+                    try:
+                        size = _tree_size(full)
+                    except OSError:
+                        size = None
+                else:
+                    kind = "file"
+                    size = st.st_size
+            except OSError as exc:
+                items.append({"name": name, "size": None,
+                              "kind": "unreadable",
+                              "error": type(exc).__name__})
+                continue
+            total += size or 0
+            items.append({"name": name, "size": size, "kind": kind})
+        return {"deleted": 0, "bytesFreed": 0, "skipped": [], "removed": [],
+                "items": items, "itemCount": len(items), "totalBytes": total,
+                "exists": True,
+                "note": "发现旧备份目录（共 %d 项，约 %d 字节）："
+                        "只报告不删除，需要用户手工处理" % (len(items), total),
+                "policy": "只报告不删除，需要用户手工处理"}
+
+    # updates / upgradeBackups：data_dir 下的固定直属目录，不搜索。
+    root = updates_dir() if scope == "updates" else upgrade_backups_dir()
     doomed, skipped = _scan_flat(root)
+    if scope == "updates":
+        # 2.1.19 / C：updates 白名单 —— 只删直属 .zip（大小写不敏感）。
+        # install-*.log 是排查升级失败唯一证据源，一律保护；
+        # 其他后缀同样跳过；保护名单里的名字永不删。
+        kept = []
+        for full, name, size, kind in doomed:
+            low = name.lower()
+            if low.endswith(".zip"):
+                kept.append((full, name, size, kind))
+            elif fnmatch.fnmatch(low, "install-*.log"):
+                skipped.append({"path": name, "reason": "protected",
+                                "note": "升级安装日志，保留作排查证据"})
+            elif low in _PROTECTED_LOWER:
+                skipped.append({"path": name, "reason": "protected"})
+            else:
+                skipped.append({"path": name, "reason": "unlisted_extension"})
+        doomed = kept
+
+    # 2.1.19 / 边界5：保护名单对两个 flat scope 全局生效（不只 updates）。
+    kept2 = []
+    for full, name, size, kind in doomed:
+        if name.lower() in _PROTECTED_LOWER:
+            skipped.append({"path": name, "reason": "protected"})
+        else:
+            kept2.append((full, name, size, kind))
+    doomed = kept2
     for full, name, size, kind in doomed:
         if dry_run:
             deleted += 1
             bytes_freed += size
             continue
+        # 缺口 2：目录候选删前查内部重解析点（与 oldVersions 同一判据）；
+        # 链接指向的目标树不属于本 scope，绝不能跟着删。
+        if kind == "dir":
+            try:
+                if _has_any_reparse_inside(full):
+                    skipped.append({"path": name, "reason": "reparse_inside"})
+                    continue
+            except OSError:
+                skipped.append({"path": name, "reason": "reparse_inside"})
+                continue
         try:
             _remove(full, kind)
             deleted += 1
             bytes_freed += size
+        except errors.AppError as exc:
+            # 2.1.19 第二轮：身份复核失败抛 AppError，逐项记 skipped 不整体失败
+            skipped.append({"path": name, "reason": exc.code,
+                            "message": exc.message})
         except OSError as exc:
             # 占用/权限：记进 skipped，不让整体失败
             skipped.append({"path": name, "reason": type(exc).__name__})
@@ -723,17 +959,8 @@ def cleanup(body) -> dict:
         result["scopes"][scope] = out
         result["bytesFreedTotal"] += int(out.get("bytesFreed") or 0)
 
-    # legacyBackups 真删后，若目录已空则连目录本身一起删掉（需求："真删后目录消失"）
-    if "legacyBackups" in opts["scopes"] and not opts["dryRun"]:
-        legacy = legacy_backup_dir()
-        if legacy:
-            try:
-                if not os.listdir(legacy):
-                    os.rmdir(legacy)
-                    result["legacyBackupDir"] = ""
-                    result["legacyNote"] = "旧备份目录已清理并移除。"
-            except OSError:
-                pass
+    # 2.1.19：legacyBackups 已下线删除能力，不再"清空后连目录一起 rmdir"。
+    # 旧目录只报告，是否移动/删除由用户手工决定。
 
     legacy = legacy_backup_dir()
     if legacy:

@@ -26,24 +26,28 @@ from . import errors, logx, paths
 # 缺文件或摘要不匹配一律拒绝安装——这比"猜一个能跑就行"重要。
 TRUST_FILE = "trusted_updater.json"
 
-# 2.1.14：起升级脚本改成**三级降级**，谁成算谁。
-# 为什么：2.1.12 只用 CREATE_BREAKAWAY_FROM_JOB，但该 flag 要求父进程所在 Job 允许 breakaway；
-# 不允许时 CreateProcess 返回 ERROR_ACCESS_DENIED，Python 直接抛 PermissionError，
-# 升级按钮就此打死（实测 2.1.12 上点更新装 2.1.13 报 CAPABILITY_UNAVAILABLE/PermissionError）。
+# 2.1.19：启动档位改为四档，CREATE_NO_WINDOW 首选
+# （依据：调查-启动档位与停机超时-20261212.md、调查-Job与breakaway-20261212.md，全部实测）。
 #
-# 顺序：
-#   1) breakaway  = CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS   跳出 Job（最理想，父进程退出不连坐）
-#   2) detached   = DETACHED_PROCESS                               跳出控制台但仍留在 Job 里
-#   3) plain      = 不传 creationflags                             与 2.1.11 及以前一致
-# 实际用了哪一档写进 /v2/update/status 的 message（spawn=breakaway|detached|plain），便于排错。
+# 实测事实（修正 2.1.14/2.1.16 时期的旧设计说明）：
+# - detached（DETACHED_PROCESS，零 console）不是"跳出控制台但仍留 Job"的可用档：
+#   powershell.exe 在零 console 下启动即静默退出——0.1 秒内 rc=0、零输出，任何参数
+#   （-File/-Command/-Help）、任何父进程（含 pythonw）都一样。是 powershell 特有的
+#   "确定性不执行"，不是时有时无的环境问题。
+# - CREATE_NO_WINDOW（0x08000000）分配隐藏 console，powershell 正常执行
+#   （探针 rc=7、marker 落盘），且不继承父进程可见控制台 → 首选。
+# - plain（无 flags）也能执行，但会弹黑框 → 第二档。
+# - breakaway（CREATE_BREAKAWAY_FROM_JOB|DETACHED_PROCESS）在启动者所在 Job 不给
+#   BREAKAWAY_OK(0x800)/SILENT_BREAKAWAY_OK(0x1000) 位时 CreateProcess 必然
+#   ERROR_ACCESS_DENIED（PermissionError，2.1.12 与 2.1.19 两轮实测一致）→ 垫底保留
+#   （结构与诊断字段不删），不指望它成。
+# 实际用了哪一档写进 /v2/update/status 的 message（spawn=no_window|plain|detached|breakaway），便于排错。
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 DETACHED_PROCESS = 0x00000008
+CREATE_NO_WINDOW = 0x08000000
 
-# 2.1.16：顺序改为 plain 优先。原因（实测 2.1.14 → 2.1.15）：
-#   spawn=detached 时 Popen 成功、但 powershell.exe 没有控制台，-File 直接退出，
-#   脚本一行都没执行（脚本目录连日志文件都没生成）。
-#   plain（带控制台）是 2.1.11 及以前一直能跑的档位，先保证能跑，再谈脱离 Job。
 SPAWN_ATTEMPTS = (
+    ("no_window", CREATE_NO_WINDOW),
     ("plain", 0),
     ("detached", DETACHED_PROCESS),
     ("breakaway", CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS),
@@ -52,7 +56,7 @@ SPAWN_ATTEMPTS = (
 
 _state = {"state": "idle", "version": "", "path": "", "startedAt": None,
           "finishedAt": None, "rc": None, "message": "",
-          # 2.1.14：实际用了哪一档启动（breakaway|detached|plain），排错用
+          # 2.1.14：实际用了哪一档启动（no_window|plain|detached|breakaway），排错用
           "spawn": ""}
 _guard = threading.Lock()
 _proc: subprocess.Popen | None = None
@@ -157,7 +161,7 @@ def install(zip_path: str, version: str) -> dict:
         out_fh = open(install_log, "ab", buffering=0)
     except OSError:
         out_fh = None
-    # 2.1.16：plain 优先（见 SPAWN_ATTEMPTS 注释）。
+    # 2.1.19：no_window 首选（见 SPAWN_ATTEMPTS 注释）。
     _proc = None
     spawn_used = ""
     spawn_errors = []
@@ -178,7 +182,6 @@ def install(zip_path: str, version: str) -> dict:
             spawn_errors.append("%s:%s" % (mode, type(exc).__name__))
             logx.log("update.install", "启动档位失败，降级重试",
                      mode=mode, reason=type(exc).__name__)
-
     if _proc is None:
         # 2.1.18：全档失败也要关掉父进程侧日志句柄，不留泄漏
         if out_fh is not None:
@@ -191,7 +194,7 @@ def install(zip_path: str, version: str) -> dict:
                            "spawn": "",
                            "message": "启动失败：全部档位均失败（%s）" % ", ".join(spawn_errors)})
         raise errors.AppError(503, errors.CAPABILITY_UNAVAILABLE,
-                              "无法启动升级脚本（三档均失败）",
+                              "无法启动升级脚本（四档均失败）",
                               {"reason": "spawn_all_failed",
                                "attempts": spawn_errors,
                                "nextAction": "run_upgrade_script_manually"})

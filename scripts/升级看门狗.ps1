@@ -528,6 +528,116 @@ function Log-Exception([System.Management.Automation.ErrorRecord]$err) {
 Log "==== 看门狗升级 $stamp ===="
 $script:ExitCode = 0
 Log ("进程：pid=" + $PID + "；父进程已退出也不影响本脚本（2.1.12 已脱离 Job）")
+
+# ---------------------------------------------------------------- 2.1.19 / C：启动 Job 诊断（停机前写入，即使后续超时也留证）
+# 8 个固定字段（跨版本 grep）：job.query.status / job.is_in_job / job.limit_flags /
+#   kill_on_job_close / breakaway_ok / spawn.mode / spawn.flags / watchdog.pid
+# 纪律：任何诊断失败都不阻断升级——status=unavailable+错误码，其余字段 unknown。
+# 实测注意：IsProcessInJob 的 hProcess 必须传当前进程伪句柄（GetCurrentProcess().Handle），
+# 传 IntPtr.Zero 会返回 err=6（ERROR_INVALID_HANDLE）失败（2026-12-12 实测）。
+function Write-JobDiagnostics {
+    $job = @{
+        "job.query.status"  = "unknown"
+        "job.is_in_job"    = "unknown"
+        "job.limit_flags"   = "unknown"
+        "kill_on_job_close" = "unknown"
+        "breakaway_ok"      = "unknown"
+    }
+    try {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class WdJobDiag {
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool IsProcessInJob(IntPtr hProcess, IntPtr hJob, out bool result);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool QueryInformationJobObject(IntPtr hJob, int infoClass, out JOBOBJECT_EXTENDED_LIMIT_INFORMATION info, int cb, out int ret);
+    [StructLayout(LayoutKind.Sequential)]
+    public struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+        public Int64 PerProcessUserTimeLimit;
+        public Int64 PerJobUserTimeLimit;
+        public UInt32 LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public UInt32 ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public UInt32 PriorityClass;
+        public UInt32 SchedulingClass;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct IO_COUNTERS {
+        public UInt64 ReadOperationCount;
+        public UInt64 WriteOperationCount;
+        public UInt64 OtherOperationCount;
+        public UInt64 ReadTransferCount;
+        public UInt64 WriteTransferCount;
+        public UInt64 OtherTransferCount;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+    }
+}
+"@ -ErrorAction SilentlyContinue
+        # hProcess 用当前进程伪句柄；IntPtr.Zero 实测 err=6
+        $hProc = [System.Diagnostics.Process]::GetCurrentProcess().Handle
+        $inJob = $false
+        $okIn = [WdJobDiag]::IsProcessInJob($hProc, [IntPtr]::Zero, [ref]$inJob)
+        if (-not $okIn) {
+            $job["job.query.status"] = "unavailable:" + [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        } else {
+            $job["job.is_in_job"] = if ($inJob) { "True" } else { "False" }
+            if (-not $inJob) {
+                $job["job.query.status"] = "ok"
+                $job["job.limit_flags"] = "0x0"
+                $job["kill_on_job_close"] = "False"
+                $job["breakaway_ok"] = "False"
+            } else {
+                $info = New-Object WdJobDiag+JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+                $ret = 0
+                # JobObjectExtendedLimitInformation = 9
+                $okQ = [WdJobDiag]::QueryInformationJobObject([IntPtr]::Zero, 9, [ref]$info,
+                             [Runtime.InteropServices.Marshal]::SizeOf([type][WdJobDiag+JOBOBJECT_EXTENDED_LIMIT_INFORMATION]), [ref]$ret)
+                if (-not $okQ) {
+                    $job["job.query.status"] = "unavailable:" + [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+                } else {
+                    $flags = [uint32]$info.BasicLimitInformation.LimitFlags
+                    $job["job.query.status"]  = "ok"
+                    $job["job.limit_flags"]   = ("0x{0:X}" -f $flags)
+                    $job["kill_on_job_close"] = if (($flags -band 0x2000) -ne 0) { "True" } else { "False" }
+                    $job["breakaway_ok"]      = if ((($flags -band 0x800) -ne 0) -or (($flags -band 0x1000) -ne 0)) { "True" } else { "False" }
+                }
+            }
+        }
+    } catch {
+        # 结构 / Add-Type 级失败：不阻断升级
+        if ($job["job.query.status"] -eq "unknown") {
+            $job["job.query.status"] = "unavailable:" + $_.Exception.GetType().Name
+        }
+    }
+    $job["spawn.mode"]   = "unknown"
+    $job["spawn.flags"]  = "unknown"
+    $job["watchdog.pid"] = "unknown"
+    # spawn.mode / spawn.flags：本脚本是被 update_install.py 哪一档拉起来的，脚本侧无法
+    # 自证（真值记录在 /v2/update/status 的 spawn 字段与 install 日志），如实写 unknown。
+    # watchdog.pid：从数据目录 runtime.json 直接读（$rt 此时尚未解析）。
+    try {
+        $rtEarly = Read-Runtime
+        if ($null -ne $rtEarly -and $rtEarly.pid) { $job["watchdog.pid"] = "$($rtEarly.pid)" }
+    } catch { }
+    foreach ($k in @("job.query.status","job.is_in_job","job.limit_flags","kill_on_job_close","breakaway_ok","spawn.mode","spawn.flags","watchdog.pid")) {
+        Log ("job.diag {0}={1}" -f $k, $job[$k])
+    }
+}
+
+# 2.1.19 / C：诊断必须在停机之前落日志——放在第 1 阶段进入前调用
+Write-JobDiagnostics
+
 Enter-Phase 1 "校验新包"
 
 try {
@@ -693,34 +803,109 @@ if ($DryRun) {
 Enter-Phase 2 "停机（请求优雅退出并等进程退出）"
 $ownerKey = (Get-Content (Join-Path $dataDir "owner.key") -Raw).Trim()
 $headers = @{ "X-Wb-Session-Id" = "wb-upgrade-script"; "X-Watchdog-Owner" = $ownerKey }
-$oldExe = Find-CurrentExe
+
+# 2.1.19 / B：shutdown 发给 runtime.json 指向的实例，等待目标必须与它是同一个进程。
+# 旧实现 $oldExe = Find-CurrentExe 从"活进程里挑 StartTime 最新"，双实例时与 shutdown
+# 目标不是同一进程 → 等一个从未被要求退出的进程 → 白等满 30 秒后失败
+# （2026-12-12 01:07 升级失败根因）。现在改为 pid 优先。
+$rtRt = Read-Runtime
+if ($null -ne $rtRt -and $rtRt.pid) {
+    Log ("runtime.json：pid=" + $rtRt.pid + "  port=" + $rtRt.port + "  bootId=" + $rtRt.bootId + "  version=" + $rtRt.version)
+} else {
+    Log "runtime.json：读不到 pid（$($rt.port) 上实例照常收到 shutdown）"
+}
+
+$rtPid = 0
+$oldExe = $null
+if ($null -ne $rtRt -and $rtRt.pid) {
+    $rtPid = [int]$rtRt.pid
+    try {
+        $rtProc = Get-Process -Id $rtPid -ErrorAction Stop
+        $oldExe = [System.IO.Path]::GetFullPath($rtProc.Path)
+        Log "目标进程（pid=$rtPid）Path：$oldExe"
+    } catch {
+        Log "pid 取不到（$rtPid 不在运行），已退回按进程名挑最新。"
+        $oldExe = Find-CurrentExe
+    }
+} else {
+    Log "runtime.json 无 pid，按进程名挑最新（旧逻辑）。"
+    $oldExe = Find-CurrentExe
+}
 if ($null -eq $oldExe) { Fail "找不到当前运行的 exe（$runDir 下没有 DSH看门狗_V*）" }
 Log "当前 exe：$oldExe"
 
-$shutdownOk = $false
-try {
-    $opId = "upgrade-$stamp"
-    $resp = Api "POST" "/v2/admin/lifecycle" @{ operationId = $opId; expectedBootId = $rt.bootId; action = "shutdown" } $headers 20
-    if ($resp.ok) { $shutdownOk = $true; Log "已请求优雅退出（操作 $opId）" }
-} catch {
-    Log "优雅退出接口调用失败：$($_.Exception.Message)"
+# runtime.pid 对应进程已不存在 → 不直接 Fail：先看端口是否已释放。
+# 已释放 = 停机其实已完成，按"已完成停机"继续；仍被占用 = 目标消失但端口没交出来，才 Fail。
+$targetAlreadyGone = $false
+if ($rtPid -gt 0) {
+    $rtProcCheck = Get-Process -Id $rtPid -ErrorAction SilentlyContinue
+    if ($null -eq $rtProcCheck) {
+        $targetAlreadyGone = $true
+        Log "runtime.json 指向的 pid $rtPid 已不在运行。"
+        $portBusy = $false
+        try {
+            $probe = Invoke-RestMethod -Uri "http://127.0.0.1:$($rt.port)/status" -TimeoutSec 2
+            if ($probe.ok) { $portBusy = $true }
+        } catch { }
+        if ($portBusy) {
+            Fail "目标进程消失但端口 $($rt.port) 未释放（可能被另一实例占用），停机目标不一致，已中止升级。"
+        }
+        Log "端口 $($rt.port) 已释放 → 视为停机已完成，继续升级。"
+    }
 }
 
-$proc = Get-Process -Name "DSH看门狗" -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $oldExe }
-$deadline = (Get-Date).AddSeconds($StopTimeoutSec)
-while ((Get-Date) -lt $deadline) {
-    $alive = Get-Process -Name "DSH看门狗" -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $oldExe }
-    if ($null -eq $alive) { break }
-    Start-Sleep -Milliseconds 500
+$shutdownOk = $false
+if (-not $targetAlreadyGone) {
+    try {
+        $opId = "upgrade-$stamp"
+        $resp = Api "POST" "/v2/admin/lifecycle" @{ operationId = $opId; expectedBootId = $rt.bootId; action = "shutdown" } $headers 20
+        if ($resp.ok) { $shutdownOk = $true; Log "已请求优雅退出（操作 $opId）" }
+    } catch {
+        Log "优雅退出接口调用失败：$($_.Exception.Message)"
+    }
 }
-$still = Get-Process -Name "DSH看门狗" -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $oldExe }
-if ($null -ne $still) {
-    # 2.1.7 / M-004：停止超时一律中止升级，不再强杀后继续安装。
-    # 强杀会留下未 checkpoint 的 WAL，之后拿到的"备份"不是一致快照，回滚也不可靠。
-    # 此时还没动过任何文件（备份在停机之后才做），中止是安全的。
-    Fail "优雅退出未在 $StopTimeoutSec 秒内完成（进程仍在运行：$oldExe）。已中止升级，未修改任何文件。请手动关闭看门狗后重试，或用 -StopTimeoutSec 加大等待。"
+
+# 2.1.19 / B：等待判据 pid 优先——轮询 Get-Process -Id $rtPid 消失即视为退出；
+# Path 作二次确认，不一致只记告警、不阻塞。端口可复用只作辅助证据，绝不单独放行
+# （pid 复用会误判：新进程占了端口不代表旧进程退了）。
+if ($targetAlreadyGone) {
+    Log "旧实例已停止（runtime pid 已先退出且端口已释放）"
+} elseif ($rtPid -gt 0) {
+    $deadline = (Get-Date).AddSeconds($StopTimeoutSec)
+    $warnedPathMismatch = $false
+    while ((Get-Date) -lt $deadline) {
+        $alive = Get-Process -Id $rtPid -ErrorAction SilentlyContinue
+        if ($null -eq $alive) { break }
+        if (-not $warnedPathMismatch -and $alive.Path -and
+            ([System.IO.Path]::GetFullPath($alive.Path) -ne $oldExe)) {
+            Log "警告：pid $rtPid 仍在运行，但其 Path 已与目标 exe 不一致（pid 复用？）——仅记录，不阻塞。"
+            $warnedPathMismatch = $true
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    $still = Get-Process -Id $rtPid -ErrorAction SilentlyContinue
+    if ($null -ne $still) {
+        # 2.1.7 / M-004：停止超时一律中止升级，不再强杀后继续安装。
+        # 强杀会留下未 checkpoint 的 WAL，之后拿到的"备份"不是一致快照，回滚也不可靠。
+        # 此时还没动过任何文件（备份在停机之后才做），中止是安全的。
+        Fail "优雅退出未在 $StopTimeoutSec 秒内完成（pid $rtPid 仍在运行：$oldExe）。已中止升级，未修改任何文件。请手动关闭看门狗后重试，或用 -StopTimeoutSec 加大等待。"
+    }
+    Log "旧实例已停止（pid $rtPid 已退出）"
+} else {
+    # 兜底（runtime.json 连 pid 都没有时）：沿用旧的按 Path 等待
+    $proc = Get-Process -Name "DSH看门狗" -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $oldExe }
+    $deadline = (Get-Date).AddSeconds($StopTimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        $alive = Get-Process -Name "DSH看门狗" -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $oldExe }
+        if ($null -eq $alive) { break }
+        Start-Sleep -Milliseconds 500
+    }
+    $still = Get-Process -Name "DSH看门狗" -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $oldExe }
+    if ($null -ne $still) {
+        Fail "优雅退出未在 $StopTimeoutSec 秒内完成（进程仍在运行：$oldExe）。已中止升级，未修改任何文件。请手动关闭看门狗后重试，或用 -StopTimeoutSec 加大等待。"
+    }
+    Log "旧实例已停止（已确认进程退出）"
 }
-Log "旧实例已停止（已确认进程退出）"
 
 Enter-Phase 3 "等待旧实例退出（已确认）"
 # 3. 一致性快照（2.1.7 / M-004：必须在**确认进程退出之后**取）
