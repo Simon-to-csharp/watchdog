@@ -81,16 +81,21 @@ curl -s -X POST http://127.0.0.1:{port}/v2/send \
 
 # 这是硬性协作要求
 
-**POST `/v2/send` 拿到 `requestId` 后，必须立刻在后台启动 `GET /v2/requests/{id}/wait`，保持本 WorkBuddy 会话挂起等待 DSH 回复。派活之后不许发完就走，不许等下一轮对话再顺便查看。**
+**POST `/v2/send` 拿到 `requestId` 后，必须立刻以「后台任务」方式启动 `GET /v2/requests/{id}/wait`。不许让当前这轮对话停下来等，也不许发完就走、等下一轮对话再顺便查看。**
 
-示例：
+- **后台 = 不占前台**：等待期间本会话必须能继续接收用户的指令、继续和用户对话。禁止用前台阻塞式 `curl` 死等，禁止在回复里写“我等一下结果”再干等。用户要的效果是：任务在后台跑着，聊天照常进行。
+- **超时不是失败**：`timeoutSec` 范围 1–600。返回 `timedOut=true` 只表示这一段没等到，必须立刻再挂同一个 wait，直到拿到终态。建议一轮定 300 秒，两轮覆盖一次常见长任务。
+- **双轨盯单**：只挂 `wait` 不够——前台等待被系统转后台后可能没人看。同一个 `requestId` 另起一个轮询 `GET /v2/requests/{id}` 的盯单任务（间隔 60 秒左右），任一拿到终态即收。此条来自交接文档 2.2 节的实测教训（“只做①不做②，就是我这次犯的错”）。
+- **终态到达要主动报**：后台任务拿到终态后先判读再向用户汇报；不许把“后台已完成”当成“已经汇报过”。
+
+示例（作为后台任务运行，不阻塞对话）：
 
 ```bash
 curl -s -H "X-Wb-Session-Id: <你的会话 id>" \
   "http://127.0.0.1:{port}/v2/requests/<requestId>/wait?timeoutSec=300"
 ```
 
-这条请求可以作为后台等待任务运行。等待期间继续保持会话可接收结果。`timeoutSec` 范围是 1–600，超时看返回的 `timedOut`，随后再次调用同一个 wait，直到得到终态。分层判断状态：`sendState=accepted` 仅表示上游受理；请求的 `outcome` 表示本请求在看门狗侧的结果；关联事件 `reason.kind=completed` 表示 DSH 这一轮结束。三者不得互相替代。只有读取对应请求的终态证据并检查交付内容后，才判断任务是否完成；遇到 `error`、`aborted`、`unconfirmed` 或证据缺失时如实报告其状态。失败查看 `failureCode`、`evidence.reason.error.message` 和 `upstreamError`。
+分层判断状态：`sendState=accepted` 仅表示上游受理；请求的 `outcome` 表示本请求在看门狗侧的结果；关联事件 `reason.kind=completed` 表示 DSH 这一轮结束。三者不得互相替代。只有读取对应请求的终态证据并检查交付内容后，才判断任务是否完成；遇到 `error`、`aborted`、`unconfirmed` 或证据缺失时如实报告其状态。失败查看 `failureCode`、`evidence.reason.error.message` 和 `upstreamError`。
 
 ## 6. 收 DSH 留言三件套
 
@@ -155,26 +160,35 @@ AI 在使用看门狗过程中，可主动提出「可沉淀的协作规则」�
 - claim 后漏 ack。消息会停在 claimed 直到租约过期。
 - 把 7789 当默认端口。2.0 永不使用 7789。
 - 指定端口被占后自行顺延。应报告 409。
-- 取会话事件：**先带 `sinceSeq` 取增量**；首次或要复盘再显式放大 `maxBytes`。默认只给最近 50 条 / 64KB，`truncated=true` 时按 `nextSinceSeq` 继续翻；要全量就传 `maxBytes=0`。`afterSeq` 已废弃，不要再用。
+- 取会话事件：**先带 `sinceSeq` 取增量**；首次或要复盘再显式放大 `maxBytes`。默认只给最近 50 条 / 64KB；要全量就传 `maxBytes=0`。`afterSeq` 已废弃，不要再用。
 
-  三种取法（照抄改 `<sid>` 即可，别在轮询里用第三种）：
+  **默认页是尾部窗口。** 不带 `sinceSeq`/`beforeSeq` 时返回的是**会话最新一页**，页内按 seq 升序；`hasMore=true` 表示还有**更早的**，不代表还有更新的。
+  - 追新：用 `sinceSeq=nextSinceSeq`；安静会话返回空页是**正确行为**（没有更新的了），不是故障。
+  - 往回翻找更早的：用 `beforeSeq=<本页最小 seq>`（接口支持，写法 `seq<beforeSeq`）。
+  - `hasMore` 不指明方向，别拿它猜前后。上游覆盖非 complete 时仍可能有历史缺口。
+
+  **`truncatedBy` 的真实语义**：它表示**最初按哪个上限裁了候选**，不是「最终卡在哪个上限」。实测：count=14、maxRecords=200、maxBytes=65536，返回 `truncatedBy="records"`——因为候选原本超过 200 条先被裁到 200，再按字节只装下 14 条，但「最初因条数裁」的标记保留。所以看到 count 远小于 maxRecords 却标 records，是**正常现象**，不代表异常。判断「有没有更早的」只看 `hasMore` 和 `nextSinceSeq`。
+
+  **`fields` 不作用于 records 形状**：`fields` 只对 `shape=events`（投影视图）生效；`shape=records`（或默认）返回**原始记录**，`fields` 被静默忽略，仍返回完整 `{type,event}` 结构。不要用 `fields` 给原始记录减字节——减不了；要减字节请调 `maxBytes` 或改用 `shape=events`。`shape=both` 时分清原始记录与投影两部分。
+
+  三种取法（照抄改 `<sid>` 即可，别在轮询里用第三种；示例里的 `7790` 用运行时真值区块给的 `{port}` 实际值替换）：
 
   ```bash
-  # ① 日常轮询（最省）：只取上次之后的新记录
+  # ① 日常轮询（最省）：只取上次之后的新记录（安静时空页=没有更新的，是正常行为）
   curl -s -H "X-Wb-Session-Id: $WB_SESSION_ID" \
     "http://127.0.0.1:7790/v2/session/events?dshSessionId=<sid>&sinceSeq=<上一轮返回的 nextSinceSeq>"
 
-  # ② 第一次接上一个会话（不知道游标）：不传参，默认最多 50 条 / 64KB
+  # ② 第一次接上一个会话（不知道游标）：不传参，默认拿到的是「尾部窗口」——最新 50 条 / 64KB，不是从最早开始的
   curl -s -H "X-Wb-Session-Id: $WB_SESSION_ID" \
     "http://127.0.0.1:7790/v2/session/events?dshSessionId=<sid>"
-  # 若返回 "truncated": true，就用返回的 nextSinceSeq 再按 ① 翻下一页
+  # 往回翻更早的：beforeSeq=<本页最小 seq>；判断「有没有更早的」看 hasMore
 
   # ③ 复盘/导出/核对历史：显式要全量（长会话可能是十几 MB，别用在轮询里）
   curl -s -H "X-Wb-Session-Id: $WB_SESSION_ID" \
     "http://127.0.0.1:7790/v2/session/events?dshSessionId=<sid>&maxBytes=0"
   ```
 
-  什么时候用哪种：**等回复、看有没有新消息 → ①**；**刚接上一个陌生会话 → ②**；**只有复盘、导出、核对历史才用 ③**。拿不准就先跑 ②，看到 `truncated` 再翻。
+  什么时候用哪种：**等回复、看有没有新消息 → ①**；**刚接上一个陌生会话 → ②（记住它是尾部窗口，要更早的用 beforeSeq 往回翻）**；**只有复盘、导出、核对历史才用 ③**。拿不准就先跑 ②。
 - 控制台直接发送非 UTF-8 中文。用 UTF-8 JSON 文件和 `--data-binary`。
 - 两个 AI 同时向用户输出。遵守单一出口。
 

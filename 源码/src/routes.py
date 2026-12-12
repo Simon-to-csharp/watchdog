@@ -121,11 +121,16 @@ ROUTE_SPECS = [
             ["throughSeq", "integer", "只取 seq<=throughSeq"],
             ["afterSeq", "integer", "已废弃，等价 sinceSeq（响应带 deprecatedParameters）"],
             ["types", "string", "逗号分隔的事件类型白名单"],
-            ["fields", "string", "seq,type,time,data 的逗号子集，默认全部"],
+            ["fields", "string", "seq,type,time,data 的逗号子集，默认全部（只对 shape=events 生效）"],
             ["shape", "string", "records|events|both，默认 records"],
             ["excludeSystemInjection", "boolean", "1/true 时过滤 system-injection"]],
          resp=["shape", "events", "records", "count", "recordCount", "hasMore",
-               "nextSinceSeq", "truncatedBy", "coverage", "deprecatedParameters"]),
+               "nextSinceSeq", "truncatedBy", "coverage", "deprecatedParameters"],
+         # 2.1.20：补 413 契约（EVENT_TOO_LARGE，events.py 单条事件超 maxBytes 时抛出）。
+         errors=[(413, "EVENT_TOO_LARGE",
+                  "单条事件超过 maxBytes，无法返回完整记录",
+                  {"seq": 265, "maxBytes": 1024,
+                   "nextAction": "raise_maxBytes_or_narrow_fields"})]),
     # 2.1.17：只读会话用量观测。默认只读库内摘要（不触发上游拉取）；observe=1 时先增量观测再返回。
     dict(m="GET", t="/v2/sessions/usage", h="h_session_usage", auth="session", cap="sessionUsage",
          data="SessionUsageData", sum="读会话用量观测摘要（事件/字节/轮次/覆盖/提醒阶段，只读）",

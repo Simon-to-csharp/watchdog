@@ -213,11 +213,14 @@ def install(zip_path: str, version: str) -> dict:
     logx.log("update.install", "升级脚本已启动", spawn=spawn_used, pid=_proc.pid)
 
     def _watch():
-        # 2.1.16：判活用**两条独立证据**，不许只等退出码——
-        #   a) 进程退出码（Popen.wait()）
-        #   b) 脚本日志里出现终态行（"结束：rc="）
-        # 30 秒内既无日志增长又没退出 → 判 spawn_failed（Popen 成功但 PowerShell
-        # 一行都没执行，典型是 detached 档没控制台直接退），不装作 installing。
+        # 2.1.20（实测-2.1.20-20261212.md A 项）：两阶段等待。
+        #   阶段 1（开工判定，30 秒上限）：等「进程退出（拿到 rc）」或「日志出现增长」之一。
+        #     日志增长只说明脚本已开工，不能当退出；30 秒仍无动静才判 spawn_failed
+        #     （Popen 成功但 PowerShell 一行都没执行，典型是 detached 档没控制台直接退）。
+        #   阶段 2（等真实退出）：确认开工后单独等 _proc.wait(timeout=0.5)，拿到真实 rc
+        #     才进终态判定。期间 state 保持 installing，不持 _guard 锁等待。
+        #   兜底：开工后 30 分钟仍未退出判 failed，防止脚本挂死永远 installing；
+        #     rc 仍是 None，文案只用 %s，绝不触发 "%d format" TypeError（2.1.19 真实崩过）。
         poll_end = time.time() + 30
         started_size = 0
         try:
@@ -225,8 +228,9 @@ def install(zip_path: str, version: str) -> dict:
         except OSError:
             pass
         rc = None
+        started = False
         while True:
-            # 退出码先查（poll 等 0.5s，拿到就跳出）
+            # 阶段 1：退出码先查（poll 等 0.5s，拿到就跳出）
             try:
                 rc = _proc.wait(timeout=0.5)
                 break
@@ -238,7 +242,8 @@ def install(zip_path: str, version: str) -> dict:
             except OSError:
                 size = 0
             if size > started_size:
-                break                      # 有日志 → 脚本确实在跑
+                started = True               # 有日志 → 脚本确实开工了，但还没退出
+                break
             if time.time() > poll_end:
                 # 30 秒无日志无退出：判 spawn_failed
                 with _guard:
@@ -252,7 +257,30 @@ def install(zip_path: str, version: str) -> dict:
                 logx.log("update.install", "spawn_failed：30秒无日志无退出",
                          spawn=spawn_used, log=install_log)
                 return
-        # 到这里说明进程已退出
+        if started:
+            # 阶段 2：开工确认，只等真实退出。state 保持 installing，不持锁等待。
+            hard_end = time.time() + 30 * 60
+            rc = None
+            while True:
+                try:
+                    rc = _proc.wait(timeout=0.5)
+                    break                     # 真实退出码，进终态判定
+                except subprocess.TimeoutExpired:
+                    pass
+                if time.time() > hard_end:
+                    # 兜底：脚本挂死。rc 仍为 None，文案只用 %s，不用 %d。
+                    with _guard:
+                        _state.update({"state": "failed",
+                                       "finishedAt": int(time.time() * 1000),
+                                       "rc": None,
+                                       "spawn": spawn_used,
+                                       "log": install_log,
+                                       "message": ("spawn=%s 升级脚本运行超30分钟未退出；日志=%s"
+                                                   % (spawn_used, install_log))})
+                    logx.log("update.install", "升级脚本运行超30分钟未退出",
+                             spawn=spawn_used, log=install_log)
+                    return
+        # 到这里 rc 一定是真实退出码（绝不为 None）
         with _guard:
             kept_spawn = _state.get("spawn") or ""
             ok = (rc == 0)

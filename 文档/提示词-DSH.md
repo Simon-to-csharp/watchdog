@@ -121,26 +121,35 @@ AI 在使用看门狗过程中，可主动提出「可沉淀的协作规则」�
 - 把 `state.inbox.available` 当成自己的留言数量。它是全局计数。
 - 只用 `peek`。未指定收件人的留言要靠 `claim(includeUnassigned:true)`。
 - `claim` 后漏 `ack`。消息会停在 `claimed` 直到租约过期。
-- 取会话事件：先带 `sinceSeq` 取增量（增量通常不会被截断）；首次或要复盘再显式放大 `maxBytes`。默认只给最近 50 条 / 64KB，`truncated=true` 时按 `nextSinceSeq` 继续翻；要全量就传 `maxBytes=0`。`afterSeq` 已废弃。
+- 取会话事件：先带 `sinceSeq` 取增量（增量通常不会被截断）；首次或要复盘再显式放大 `maxBytes`。默认只给最近 50 条 / 64KB；要全量就传 `maxBytes=0`。`afterSeq` 已废弃。
 
-  三种取法（照抄改 `<sid>` 即可，别在轮询里用第三种）：
+  **默认页是尾部窗口。** 不带 `sinceSeq`/`beforeSeq` 时返回的是**会话最新一页**，页内按 seq 升序；`hasMore=true` 表示还有**更早的**，不代表还有更新的。
+  - 追新：用 `sinceSeq=nextSinceSeq`；安静会话返回空页是**正确行为**（没有更新的了），不是故障。
+  - 往回翻找更早的：用 `beforeSeq=<本页最小 seq>`（接口支持，写法 `seq<beforeSeq`）。
+  - `hasMore` 不指明方向，别拿它猜前后。上游覆盖非 complete 时仍可能有历史缺口。
+
+  **`truncatedBy` 的真实语义**：它表示**最初按哪个上限裁了候选**，不是「最终卡在哪个上限」。实测：count=14、maxRecords=200、maxBytes=65536，返回 `truncatedBy="records"`——因为候选原本超过 200 条先被裁到 200，再按字节只装下 14 条，但「最初因条数裁」的标记保留。所以看到 count 远小于 maxRecords 却标 records，是**正常现象**，不代表异常。判断「有没有更早的」只看 `hasMore` 和 `nextSinceSeq`。
+
+  **`fields` 不作用于 records 形状**：`fields` 只对 `shape=events`（投影视图）生效；`shape=records`（或默认）返回**原始记录**，`fields` 被静默忽略，仍返回完整 `{type,event}` 结构。不要用 `fields` 给原始记录减字节——减不了；要减字节请调 `maxBytes` 或改用 `shape=events`。`shape=both` 时分清原始记录与投影两部分。
+
+  三种取法（照抄改 `<sid>` 即可，别在轮询里用第三种；示例里的 `7790` 用运行时真值区块给的 `{port}` 实际值替换）：
 
   ```bash
-  # ① 日常轮询（最省）：只取上次之后的新记录
+  # ① 日常轮询（最省）：只取上次之后的新记录（安静时空页=没有更新的，是正常行为）
   curl -s -H "X-Wb-Session-Id: $DSH_SESSION_ID" \
     "http://127.0.0.1:7790/v2/session/events?dshSessionId=<sid>&sinceSeq=<上一轮返回的 nextSinceSeq>"
 
-  # ② 第一次接上一个会话（不知道游标）：不传参，默认最多 50 条 / 64KB
+  # ② 第一次接上一个会话（不知道游标）：不传参，默认拿到的是「尾部窗口」——最新 50 条 / 64KB，不是从最早开始的
   curl -s -H "X-Wb-Session-Id: $DSH_SESSION_ID" \
     "http://127.0.0.1:7790/v2/session/events?dshSessionId=<sid>"
-  # 若返回 "truncated": true，就用返回的 nextSinceSeq 再按 ① 翻下一页
+  # 往回翻更早的：beforeSeq=<本页最小 seq>；判断「有没有更早的」看 hasMore
 
   # ③ 复盘/导出/核对历史：显式要全量（长会话可能是十几 MB，别用在轮询里）
   curl -s -H "X-Wb-Session-Id: $DSH_SESSION_ID" \
     "http://127.0.0.1:7790/v2/session/events?dshSessionId=<sid>&maxBytes=0"
   ```
 
-  什么时候用哪种：**等对方回复 → ①**；**刚接上一个陌生会话 → ②**；**只有复盘、导出、核对历史才用 ③**。拿不准就先跑 ②，看到 `truncated` 再翻。
+  什么时候用哪种：**等对方回复、追新 → ①**；**刚接上一个陌生会话 → ②（记住它是尾部窗口，要更早的用 beforeSeq 往回翻）**；**只有复盘、导出、核对历史才用 ③**。拿不准就先跑 ②。
 - 控制台直接发送非 UTF-8 中文。把 JSON 写成 UTF-8 文件并用 `--data-binary`。
 - 自检失败后继续投递。必须停下并报告错误码原文。
 

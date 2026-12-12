@@ -127,7 +127,12 @@ def _fmt_bool(value) -> str:
 
 def render(kind: str, *, version: str, protocol_version: str, port: int,
            instance_id, dsh_connected: bool) -> dict:
-    """组装 prompt 响应：运行时真值区块 → 替换正文里的五个占位符。"""
+    """组装 prompt 响应：运行时真值区块 → 替换正文里的五个占位符。
+
+    2.1.20：onboarding 按 Onboarding schema（contract.py）补齐 reason/action/promptUrl。
+    promptUrl 对应本次请求的 kind（dsh → /v2/prompts/dsh，workbuddy → /v2/prompts/workbuddy）；
+    action/reason 语义与建会话引导（service._onboarding，规格 §5.2）保持一致。
+    """
     kind = _check_kind(kind)
     text, _path = load(kind)
     head = _runtime_block(kind, version=version, protocol_version=protocol_version,
@@ -148,7 +153,13 @@ def render(kind: str, *, version: str, protocol_version: str, port: int,
             "port": int(port),
             "instanceId": instance_id,
             "dshConnected": bool(dsh_connected),
-            "onboarding": {"required": True, "role": None},
+            # 2.1.20：对齐 Onboarding schema（required/reason/action/promptUrl 必填）。
+            # promptUrl 对应本次请求的 kind；action/reason 沿用建会话引导的语义。
+            "onboarding": {"required": True,
+                           "reason": "prompt_required",
+                           "action": "GET /v2/prompts/%s" % kind,
+                           "promptUrl": "/v2/prompts/%s" % kind,
+                           "role": None},
             "sections": sections(kind, text),
             "content": content,
             "source": DOC_REL_POSIX[kind]}

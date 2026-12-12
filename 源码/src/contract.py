@@ -373,8 +373,9 @@ SCHEMAS = {
         "version": _s("string"), "protocolVersion": _s("string"),
         "port": _s("integer"), "instanceId": _nullable_str(),
         "dshConnected": _s("boolean"),
-        "onboarding": _obj({"required": _s("boolean"), "role": _nullable_str()},
-                           ["required"]),
+        # 2.1.20：/v2/prompts/* 的 onboarding 与 Onboarding schema 对齐
+        # （required/reason/action/promptUrl 必填，role 可空）。
+        "onboarding": _ref("Onboarding"),
         "sections": _arr(_s("string")), "content": _s("string"),
         "source": _s("string"),
     }, ["promptKind", "version", "protocolVersion", "port", "sections", "content"]),
@@ -590,6 +591,16 @@ def build(version):
                 "description": name,
                 "content": {"application/json":
                             {"schema": _ref("ErrorEnvelope")}}})
+        # 2.1.20：路由级 errors 声明覆盖同状态码的通用描述，附 details 与示例。
+        # 只补契约文档，不改变运行行为（错误仍由 events.py 抛出）。
+        for code, name, desc, example in spec.get("errors") or []:
+            responses[str(code)] = {
+                "description": "%s：%s" % (name, desc),
+                "content": {"application/json": {
+                    "schema": _ref("ErrorEnvelope"),
+                    "example": {"ok": False,
+                                "error": {"code": name, "message": desc,
+                                          "details": example}}}}}
         operation = {"operationId": spec["h"], "summary": spec["sum"],
                      "tags": [spec.get("cap") or "core"], "responses": responses}
         if params:
