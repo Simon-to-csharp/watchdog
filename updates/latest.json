@@ -1,8 +1,8 @@
 {
-  "version": "2.1.20",
-  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.20/DSH-Watchdog_V2.1.20.zip",
-  "sha256": "542687163d0e6b2a79ea29f5599483b6e069e991344fca0cac1ad5f4621e102c",
-  "size": 32029571,
-  "notes": "修复升级状态线程的 %d TypeError（不再谎报失败或卡在安装中）；prompts 接口 onboarding 补齐 reason/action/promptUrl；OpenAPI 补 events 的 413 EVENT_TOO_LARGE 契约；两份提示词补三条易误判说明（默认尾部窗口、truncatedBy 真实语义、fields 不作用于 records）。",
+  "version": "2.1.21",
+  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.21/DSH-Watchdog_V2.1.21.zip",
+  "sha256": "a917d1495c67d001d6baaf501bccba118e30eedb7b603322c9cb9dc1450b396e",
+  "size": 32028951,
+  "notes": "下载超时改无数据停滞语义：慢网只要还有数据就不判超时，连续无数据才换源；加 30 分钟硬上限兜底。",
   "minVersion": "2.0.12"
 }
