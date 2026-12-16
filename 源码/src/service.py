@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 import urllib.parse
 import uuid
@@ -336,8 +337,38 @@ def _busy(store, instance_id: str, dsh_session_id: str) -> dict | None:
     return None
 
 
+_SEND_LOCKS = [threading.Lock() for _ in range(64)]
+
+
+def _send_lock(store, wb_session_id: str, client_message_id: str):
+    """同一派活身份 + 幂等键的并发 send 串行化（64 槽条带锁，不锁整个实例）。"""
+    key = (getattr(store, "path", None) or id(store), wb_session_id, client_message_id)
+    return _SEND_LOCKS[hash(key) % len(_SEND_LOCKS)]
+
+
+def _existing_send(store, wb_session_id: str, client_message_id: str, text: str):
+    """幂等重放：同 (wb, clientMessageId) 同正文返回原请求；异正文 409。"""
+    row = reqs.find_by_client(store, wb_session_id, client_message_id)
+    if not row:
+        return None
+    if row.get("payload_hash") != st.payload_hash(text):
+        raise errors.conflict(errors.IDEMPOTENCY_CONFLICT,
+                              "clientMessageId 已用于另一段正文",
+                              clientMessageId=client_message_id,
+                              requestId=row["request_id"])
+    return {"request": reqs.public(row, reqs.evidence_get(store, row["request_id"])),
+            "replayed": True}
+
+
 def send(store, body: dict, wb_session_id: str) -> dict:
     """投递一段输入。幂等：同 clientMessageId 直接回原 Request，不重发。"""
+    raw_cm = body.get("clientMessageId") if isinstance(body, dict) else None
+    cm_key = raw_cm.strip() if isinstance(raw_cm, str) else ""
+    with _send_lock(store, wb_session_id, cm_key):
+        return _send_impl(store, body, wb_session_id)
+
+
+def _send_impl(store, body: dict, wb_session_id: str) -> dict:
     client_message_id = (body.get("clientMessageId") or "").strip()
     text = body.get("text")
     if not client_message_id:
@@ -363,16 +394,9 @@ def send(store, body: dict, wb_session_id: str) -> dict:
     if picks.count(True) > 1:
         raise errors.invalid("dshSessionId / newSession / replyTo 三者互斥")
 
-    existing = reqs.find_by_client(store, wb_session_id, client_message_id)
+    existing = _existing_send(store, wb_session_id, client_message_id, text)
     if existing:
-        # 幂等只对"同一段正文"成立：同 ID 换正文属于调用方出错，按规格回 409，绝不静默覆盖
-        if existing.get("payload_hash") != st.payload_hash(text):
-            raise errors.conflict(errors.IDEMPOTENCY_CONFLICT,
-                                  "clientMessageId 已用于另一段正文",
-                                  clientMessageId=client_message_id,
-                                  requestId=existing["request_id"])
-        return {"request": reqs.public(existing, reqs.evidence_get(store, existing["request_id"])),
-                "replayed": True}
+        return existing
 
     gw = gateway(store)
     target = _resolve_target(store, wb_session_id, body, gw)
@@ -382,6 +406,10 @@ def send(store, body: dict, wb_session_id: str) -> dict:
 
     holder = dsh_write.GATE.holder(dsh_session_id)
     if holder:
+        # 并发同幂等键：另一线程可能刚建好请求并正在投递，先按幂等键重放，不误报 SESSION_BUSY。
+        existing = _existing_send(store, wb_session_id, client_message_id, text)
+        if existing:
+            return existing
         raise errors.conflict(errors.SESSION_BUSY, "该 DSH 会话已有投递在执行",
                               occupiedBy={"wbSessionId": holder.get("owner"),
                                           "shortName": lease.get("short_name")},
@@ -390,6 +418,9 @@ def send(store, body: dict, wb_session_id: str) -> dict:
                               expiresAt=lease.get("expires_at"))
     busy = _busy(store, instance_id, dsh_session_id)
     if busy:
+        existing = _existing_send(store, wb_session_id, client_message_id, text)
+        if existing:
+            return existing
         raise errors.conflict(errors.SESSION_BUSY, "该 DSH 会话有一条投递尚未落定",
                               occupiedBy={"wbSessionId": busy["wb_session_id"],
                                           "requestId": busy["request_id"],
@@ -444,18 +475,86 @@ def send(store, body: dict, wb_session_id: str) -> dict:
 
 # ---------- 证据观察 ----------
 
-def observe(store, request: dict) -> dict:
-    """读事件并把 rpcId 配到轮次，写 request_evidence。不触发重发。"""
+def _observe_progress(store, request_id: str):
+    try:
+        row = store.conn.execute(
+            "SELECT observe_before_seq, observe_scan_done FROM pending_notify "
+            "WHERE request_id=?", (request_id,)).fetchone()
+        return dict(row) if row is not None else None
+    except Exception:  # noqa: BLE001 兼容无该表的极旧夹具
+        return None
+
+
+def _save_observe_progress(store, request_id: str, before_seq, scan_done: bool) -> None:
+    with store.tx() as c:
+        c.execute(
+            "UPDATE pending_notify SET observe_before_seq=?, observe_scan_done=? "
+            "WHERE request_id=?",
+            (before_seq, 1 if scan_done else 0, request_id))
+
+
+def _find_turn_end(events: list, admission_seq: int, turn_no):
+    """找 admission 之后、确切属于 turn_no 的最早 turn/end；未知轮次不得通配。"""
+    if not isinstance(turn_no, int):
+        return None
+    best = None
+    for ev in events or []:
+        if ev.get("type") != "turn/end":
+            continue
+        seq = ev.get("seq")
+        if not isinstance(seq, int) or seq <= admission_seq:
+            continue
+        data = ev.get("data") or {}
+        if data.get("turn") != turn_no:
+            continue
+        if best is None or seq < best["seq"]:
+            best = ev
+    return best
+
+
+def _nearest_turn_start(events: list, admission_seq: int):
+    """找 admission 之前最近的 turn/start（决定目标 user/message 属于哪一轮）。"""
+    best = None
+    for ev in events or []:
+        if ev.get("type") != "turn/start":
+            continue
+        seq = ev.get("seq")
+        if not isinstance(seq, int) or seq >= admission_seq:
+            continue
+        if best is None or seq > best["seq"]:
+            best = ev
+    return best
+
+
+def observe(store, request: dict, deadline: float | None = None) -> dict:
+    """读事件并把 rpcId 配到轮次，写 request_evidence。不触发重发。
+
+    deadline 为 time.monotonic() 截止时刻（恢复链分批观测用）；到期停止。
+    长历史：把扫描边界存进 pending_notify，下次从该边界继续向更早翻页；
+    未知轮次先向 admission 之前找最近 turn/start，找到确切 turn 后才允许匹配
+    该 turn 的 turn/end，禁止用其他轮次的结束事件判定终态。
+    """
     rid = request["request_id"]
     if request["send_state"] not in ("accepted", "dispatching", "unknown"):
         return {"evidence": reqs.evidence_get(store, rid), "coverage": "unavailable"}
     prompt_id = request.get("dsh_prompt_request_id")
     if not prompt_id:
         return {"evidence": reqs.evidence_get(store, rid), "coverage": "unavailable"}
+    ev_existing = reqs.evidence_get(store, rid)
+    if ev_existing and ev_existing.get("turnEndSeq") is not None:
+        return {"evidence": ev_existing, "coverage": "complete",
+                "reasonKind": (ev_existing.get("reason") or {}).get("kind")}
     gw = gateway(store, request["instance_id"])
     sid = request["dsh_session_id"]
     try:
-        state = gw.session_state(sid)
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {"evidence": reqs.evidence_get(store, rid), "coverage": "unavailable",
+                        "reason": "observe budget exhausted"}
+            state = gw.session_state(sid, timeout=max(0.05, min(remaining, 15.0)))
+        else:
+            state = gw.session_state(sid)
         cursor = dsh_read.normalize_state(state)["cursor"]
     except errors.AppError as e:
         if e.code in (errors.DSH_REJECTED, errors.DSH_PROTOCOL_ERROR) and "not" in (e.message or "").lower():
@@ -471,46 +570,135 @@ def observe(store, request: dict) -> dict:
         paired = dsh_read.pair_turn(events, hits[0]["seq"])
         return paired.get("turnEndSeq") is not None
 
-    # 2.0.9 修复：按「本请求在事件流里的位置」决定回扫深度，而不是固定 8 页。
-    # 起因：实测 session-b28a25f0 有 11770 条事件，本次 prompt 在 seq 11766，
-    # 固定 8 页（400/页）只能回溯到 ~3200 条，永远读不到它 → evidence 恒为 null
-    # → outcome 永远 pending、upstreamError 永远 null（WD-014 未修好的真正原因之一）。
+    # 2.0.9：按请求在事件流里的位置决定回扫深度。
     pages = OBSERVE_PAGES
     try:
-        obs = reqs.evidence_get(store, rid) or {}
-        start_seq = obs.get("admissionSeq") or obs.get("turnStartSeq")
+        obs0 = ev_existing or {}
+        start_seq = obs0.get("admissionSeq") or obs0.get("turnStartSeq")
         cursor_now = cursor or 0
         if isinstance(start_seq, int) and isinstance(cursor_now, int) and cursor_now > start_seq:
-            # 需要覆盖的跨度 / 每页容量，向上取整后留 2 页余量
             need = int((cursor_now - start_seq) / max(1, OBSERVE_PAGE_SIZE)) + 3
             pages = max(OBSERVE_PAGES, min(need, OBSERVE_MAX_PAGES))
             logx.log("request.observe", "按跨度扩大回扫页数",
                      req=rid, span=cursor_now - start_seq, pages=pages)
-        else:
-            # 没有 admission 记录（首次观察）：长会话按 cursor 与页容量估一个上限，
-            # 保证能覆盖到「本次投递之后写入的事件」，同时不无限回扫。
-            span_guess = max(0, int(cursor_now) - int(start_seq or cursor_now))
-            if span_guess <= 0 and isinstance(cursor_now, int):
-                # 保守取 8 页；若上一轮已 partial，调用方会再查一次
-                pages = OBSERVE_PAGES
     except Exception:  # noqa: BLE001 估算失败就用默认页数，不影响主流程
         pages = OBSERVE_PAGES
 
+    progress = _observe_progress(store, rid)
+    scan_done = bool(progress and progress.get("observe_scan_done"))
+    start_before = None
+    if progress and not scan_done and progress.get("observe_before_seq") is not None:
+        start_before = progress.get("observe_before_seq")
+
+    obs = ev_existing or {}
+    admission = obs.get("admissionSeq")
+
+    def _save_no_hit_progress(page_obj: dict, prev_before, prev_done: bool,
+                              admission_floor=None):
+        """无命中时推进/保存边界；扫描完成但新历史超过一批时要重新保存边界。"""
+        events = page_obj.get("events") or []
+        seqs = [e.get("seq") for e in events if isinstance(e.get("seq"), int)]
+        if prev_done:
+            if seqs and (page_obj.get("hasMore") or page_obj.get("coverage") == "partial"):
+                if admission_floor is None or min(seqs) > admission_floor:
+                    new_before, new_done = min(seqs), False
+                else:
+                    new_before, new_done = None, True
+            else:
+                new_before, new_done = None, True
+        elif seqs and page_obj.get("hasMore"):
+            if admission_floor is not None and min(seqs) <= admission_floor:
+                new_before, new_done = None, True
+            else:
+                new_before, new_done = min(seqs), False
+        elif seqs and page_obj.get("coverage") == "partial":
+            new_before, new_done = min(seqs), False
+        elif page_obj.get("coverage") == "partial":
+            new_before, new_done = prev_before, False
+        else:
+            new_before, new_done = None, True
+        _save_observe_progress(store, rid, new_before, new_done)
+        return new_before, new_done
+
+    # ---------- Phase 0：尚未定位目标 user/message ----------
+    if not isinstance(admission, int):
+        page = dsh_read.fetch_events(gw, sid, max_messages=OBSERVE_PAGE_SIZE,
+                                     max_pages=pages, through_seq=cursor, stop_when=_done,
+                                     deadline=deadline, before_seq=start_before)
+        hits = dsh_read.find_user_messages(page["events"], prompt_id)
+        if not hits:
+            new_before, new_done = _save_no_hit_progress(page, start_before, scan_done)
+            return {"evidence": reqs.evidence_get(store, rid),
+                    "coverage": "partial", "reason": "rpcId 尚未出现在事件里",
+                    "scanContinues": not new_done, "scanDone": new_done,
+                    "scanBeforeSeq": new_before}
+        seq = hits[0]["seq"]
+        paired = dsh_read.pair_turn(page["events"], seq)
+        ev = reqs.evidence_upsert(store, rid, seq, paired.get("turn"),
+                                  paired.get("turnStartSeq"), paired.get("turnEndSeq"),
+                                  paired.get("reason"),
+                                  paired.get("association") or "unconfirmed")
+        _save_observe_progress(store, rid, None, False)
+        coverage = "complete" if paired.get("turnEndSeq") is not None else "partial"
+        return {"evidence": ev, "coverage": coverage,
+                "reasonKind": paired.get("reasonKind"),
+                "providerHint": dsh_read.provider_hint(paired.get("reason"))}
+
+    # ---------- Phase A：已定位 admission，但缺 turn/start（轮次未知） ----------
+    if not isinstance(obs.get("turn"), int) or obs.get("turnStartSeq") is None:
+        if scan_done:
+            return {"evidence": ev_existing, "coverage": "partial",
+                    "reason": "turn/start 尚未确定（历史已扫完）",
+                    "scanContinues": False, "scanDone": True, "scanBeforeSeq": None}
+        page_start = dsh_read.fetch_events(
+            gw, sid, max_messages=OBSERVE_PAGE_SIZE, max_pages=pages,
+            through_seq=admission - 1,
+            stop_when=lambda evs: _nearest_turn_start(evs, admission) is not None,
+            deadline=deadline, before_seq=start_before)
+        start_ev = _nearest_turn_start(page_start.get("events") or [], admission)
+        if start_ev is None or not isinstance((start_ev.get("data") or {}).get("turn"), int):
+            new_before, new_done = _save_no_hit_progress(page_start, start_before, scan_done)
+            return {"evidence": reqs.evidence_get(store, rid), "coverage": "partial",
+                    "reason": "turn/start 尚未出现在 admission 之前",
+                    "scanContinues": not new_done, "scanDone": new_done,
+                    "scanBeforeSeq": new_before}
+        turn_no = (start_ev.get("data") or {}).get("turn")
+        ev = reqs.evidence_upsert(store, rid, admission, turn_no, start_ev.get("seq"),
+                                  None, None, obs.get("association") or "matched")
+        _save_observe_progress(store, rid, None, False)
+        obs = ev or {}
+        scan_done = False
+        start_before = None
+
+    # ---------- Phase B：轮次已确定，只匹配确切 turn 的 turn/end ----------
+    turn_no = obs.get("turn")
+    admission = obs.get("admissionSeq")
+    if not isinstance(turn_no, int) or not isinstance(admission, int):
+        return {"evidence": reqs.evidence_get(store, rid), "coverage": "partial",
+                "reason": "轮次尚未确定"}
+
+    def _done_end(events: list) -> bool:
+        return _find_turn_end(events, admission, turn_no) is not None
+
     page = dsh_read.fetch_events(gw, sid, max_messages=OBSERVE_PAGE_SIZE,
-                                 max_pages=pages, through_seq=cursor, stop_when=_done)
-    hits = dsh_read.find_user_messages(page["events"], prompt_id)
-    if not hits:
-        return {"evidence": reqs.evidence_get(store, rid),
-                "coverage": "partial", "reason": "rpcId 尚未出现在事件里"}
-    seq = hits[0]["seq"]
-    paired = dsh_read.pair_turn(page["events"], seq)
-    ev = reqs.evidence_upsert(store, rid, seq, paired.get("turn"), paired.get("turnStartSeq"),
-                              paired.get("turnEndSeq"), paired.get("reason"),
-                              paired.get("association") or "unconfirmed")
-    coverage = "complete" if paired.get("turnEndSeq") is not None else "partial"
-    return {"evidence": ev, "coverage": coverage,
-            "reasonKind": paired.get("reasonKind"),
-            "providerHint": dsh_read.provider_hint(paired.get("reason"))}
+                                 max_pages=pages, through_seq=cursor, stop_when=_done_end,
+                                 deadline=deadline, before_seq=start_before)
+    end = _find_turn_end(page.get("events") or [], admission, turn_no)
+    if end is not None:
+        reason = ((end.get("data") or {}).get("reason"))
+        ev = reqs.evidence_upsert(store, rid, admission, turn_no,
+                                  obs.get("turnStartSeq"), end.get("seq"), reason,
+                                  obs.get("association") or "matched")
+        _save_observe_progress(store, rid, None, False)
+        return {"evidence": ev, "coverage": "complete",
+                "reasonKind": (reason or {}).get("kind") if isinstance(reason, dict) else None,
+                "providerHint": dsh_read.provider_hint(reason)}
+    new_before, new_done = _save_no_hit_progress(page, start_before, scan_done,
+                                                 admission_floor=admission)
+    return {"evidence": ev_existing, "coverage": "partial",
+            "reason": "turn/end 尚未出现在事件里",
+            "scanContinues": not new_done, "scanDone": new_done,
+            "scanBeforeSeq": new_before}
 
 
 # ---------- 连接与自检 ----------

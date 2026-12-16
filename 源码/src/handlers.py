@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from . import auth as authx
-from . import dsh_read, errors, events, failures, inbox as inbx, leases, logx, models, requests as reqs
+from . import dsh_read, errors, events, failures, inbox as inbx, leases, logx, models, notifications, requests as reqs
 from . import roles as rolesx, service, store as st, usage as usagex
 
 APP_VERSION_FALLBACK = "0.0.0"
@@ -33,6 +33,24 @@ def _int(value, name: str, default=None):
         return int(value)
     except (TypeError, ValueError):
         raise errors.invalid("%s 必须是整数" % name)
+
+
+def _int_range(value, name: str, default: int, lo: int, hi: int) -> int:
+    n = _int(value, name, default)
+    if n is None or n < lo or n > hi:
+        raise errors.invalid("%s 必须在 %d..%d" % (name, lo, hi))
+    return n
+
+
+def _bool_arg(value, name: str, default: bool) -> bool:
+    if value is None or value == "":
+        return default
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes"):
+        return True
+    if text in ("0", "false", "no"):
+        return False
+    raise errors.invalid("%s 必须是 0/1 或 true/false" % name)
 
 
 def _instance_arg(store, raw) -> str:
@@ -240,6 +258,34 @@ def h_handshake_patch(ctx, params, query, body):
 
 # ---------- 投递 ----------
 
+def _send_meta(store, body: dict, out: dict) -> None:
+    """2.1.22 #4/#5/#15：/v2/send 成功响应附加只读用量快照与软提示。
+
+    只读 session_usage 缓存，不翻上游；任何摘要/提示异常都不能影响原发送结果。
+    """
+    req = out.get("request") or {}
+    inst = req.get("instanceId")
+    sid = req.get("dshSessionId")
+    try:
+        snap = usagex.send_snapshot(store, inst, sid)
+    except Exception:  # noqa: BLE001 摘要失败时仍返回结构化 unavailable
+        snap = dict(usagex.public(None), instanceId=inst, dshSessionId=sid)
+    out["sessionUsage"] = snap
+    hints = []
+    try:
+        text = body.get("text")
+        if isinstance(text, str) and len(text.encode("utf-8")) > usagex.TEXT_HINT_BYTES:
+            hints.append(usagex.HINT_LONG_TEXT)
+    except Exception:  # noqa: BLE001 长度提示失败不影响发送
+        pass
+    try:
+        if int(snap.get("warningStage") or 0) >= 2:
+            hints.append(usagex.HINT_STAGE2)
+    except Exception:  # noqa: BLE001
+        pass
+    out["hints"] = hints
+
+
 def h_send(ctx, params, query, body):
     if not ctx.get("wb_session_id"):
         raise errors.AppError(401, errors.CLIENT_AUTH_REQUIRED,
@@ -250,6 +296,7 @@ def h_send(ctx, params, query, body):
     # 2.0.9：顶层再给一次 outcome，便于「先发后查」的调用方少解析一层
     req = out.get("request") or {}
     out["outcome"] = req.get("outcome") or "pending"
+    _send_meta(ctx["store"], body, out)
     return 200, out
 
 
@@ -271,6 +318,27 @@ def h_request(ctx, params, query, body):
         coverage = "unavailable"
     return 200, {"request": reqs.public(row, evidence), "evidence": evidence,
                  "coverage": coverage}
+
+
+# ---------- 2.1.22 恢复链通知 ----------
+
+def h_notifications_pending(ctx, params, query, body):
+    caller = _require_caller(ctx)
+    limit = _int_range(_q(query, "limit"), "limit", 20, 1, 100)
+    observe_limit = _int_range(_q(query, "observeLimit"), "observeLimit", 5, 1, 20)
+    budget_ms = _int_range(_q(query, "observeBudgetMs"), "observeBudgetMs", 1500, 50, 5000)
+    observe = _bool_arg(_q(query, "observe"), "observe", True)
+    cursor = _q(query, "cursor")
+    if cursor is not None and not isinstance(cursor, str):
+        raise errors.invalid("cursor 必须是字符串")
+    return 200, notifications.pending(
+        ctx["store"], caller, limit=limit, cursor=cursor, observe=observe,
+        observe_limit=observe_limit, observe_budget_ms=budget_ms)
+
+
+def h_notification_ack(ctx, params, query, body):
+    caller = _require_caller(ctx)
+    return 200, notifications.ack(ctx["store"], params["requestId"], caller)
 
 
 # ---------- 收件箱 ----------

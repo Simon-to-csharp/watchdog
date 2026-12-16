@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 
 from . import errors, logx
 
@@ -84,21 +85,29 @@ def records_to_events(records: list) -> list:
 
 def fetch_events(gw, session_id: str, max_messages: int = DEFAULT_PAGE,
                  max_pages: int = 30, through_seq: int | None = None,
-                 stop_when=None) -> dict:
+                 stop_when=None, deadline: float | None = None,
+                 before_seq: int | None = None) -> dict:
     """向后分页读事件：固定 throughSeq，用本页最小 seq 作下一次 beforeSeq。
 
     stop_when(events_so_far) 返回 True 时提前结束（用于找某个 rpcId）。
+    deadline 为 time.monotonic() 截止时刻；到期停止翻页，coverage 标 partial。
+    before_seq 可从上一次扫描的边界继续向更早翻页（长历史恢复用）。
     返回 {events, hasMore, pages, cursor, coverage}。
     """
     collected: dict[int, dict] = {}
     cursor = None
-    before_seq = None
     pages = 0
     has_more = True
     full = False
     for _ in range(max_pages):
-        page = gw.session_events(session_id, max_messages=max_messages,
-                                 before_seq=before_seq, through_seq=through_seq)
+        kwargs = {"max_messages": max_messages, "before_seq": before_seq,
+                  "through_seq": through_seq}
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            kwargs["timeout"] = max(0.05, min(remaining, 30.0))
+        page = gw.session_events(session_id, **kwargs)
         pages += 1
         if not isinstance(page, dict):
             raise errors.AppError(502, errors.DSH_PROTOCOL_ERROR, "session/events 返回值异常", {})

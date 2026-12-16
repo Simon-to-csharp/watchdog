@@ -37,6 +37,8 @@ CAPABILITIES = {
     "maintenanceCleanup": True,  # POST /v2/maintenance/cleanup（一键清理）
     # 2.1.8 新增
     "cleanupOldVersions": True,  # cleanup 的 scopes 支持 oldVersions（旧版本目录）
+    # 2.1.22 恢复链
+    "notificationsPending": True,  # GET /v2/notifications/pending + POST .../ack
 }
 
 # 多实例尚未实现（2.0.7 单实例），显式写 False，避免调用方误判

@@ -90,6 +90,12 @@ def begin(store: st.Store, wb_session_id: str, client_message_id: str, text: str
                                       "clientMessageId 已用于不同的正文",
                                       {"requestId": row["request_id"],
                                        "sendState": row["send_state"]})
+            if row["outcome"] == OUTCOME_PENDING:
+                # 旧 pending 若缺少通知行（例如迁移中断后的恢复），在幂等重放时补齐；
+                # 既有终态不补通知，避免历史结果批量弹出。
+                c.execute("INSERT OR IGNORE INTO pending_notify"
+                          "(request_id,wb_session_id,created_at) VALUES(?,?,?)",
+                          (row["request_id"], row["wb_session_id"], row["created_at"]))
             return dict(row), False
         rid = st.new_id("req")
         c.execute(
@@ -99,6 +105,10 @@ def begin(store: st.Store, wb_session_id: str, client_message_id: str, text: str
             "updated_at,outcome) VALUES(?,?,?,?,?,?,?,?,?,NULL,NULL,'pending',NULL,NULL,NULL,?,?,?)",
             (rid, wb_session_id, client_message_id, h, lease_id, generation, instance_id,
              dsh_session_id, workspace_id, ts, ts, OUTCOME_PENDING))
+        # 2.1.22：请求与待通知记录同事务登记；任一失败整体回滚，绝不发上游。
+        c.execute(
+            "INSERT INTO pending_notify(request_id,wb_session_id,created_at) VALUES(?,?,?)",
+            (rid, wb_session_id, ts))
     return get(store, rid), True
 
 
@@ -108,7 +118,10 @@ def _outcome_for_state(to_state: str, cur_outcome: str | None) -> str:
     pending/dispatching → pending；failed/unknown → failed；
     accepted 本身不决定终态（可能已完成、也可能上游其实 403），
     保持既有 outcome，由证据侧 evidence_sync 抬到 completed。
+    2.1.22：已落终态不可回退/翻案。
     """
+    if cur_outcome in (OUTCOME_COMPLETED, OUTCOME_FAILED):
+        return cur_outcome
     if to_state in (PENDING, DISPATCHING):
         return OUTCOME_PENDING
     if to_state in (FAILED, UNKNOWN):
@@ -167,31 +180,52 @@ def mark_unknown(store: st.Store, request_id: str, upstream_error: str | None) -
 
 
 def recover_on_startup(store: st.Store) -> int:
-    """进程重启时仍处 dispatching 的，一律转 unknown（禁止后台补发）。"""
-    rows = store.conn.execute("SELECT request_id FROM request WHERE send_state='dispatching'").fetchall()
+    """进程重启恢复（禁止后台补发）。
+
+    - pending：已登记但尚未开始投递 → 明确失败（DELIVERY_NOT_STARTED），可查可 ACK；
+    - dispatching：发送中断 → unknown + outcome=failed（DELIVERY_UNKNOWN）；
+    - accepted 且 outcome=pending：正常在途，不误判失败。
+    """
+    rows = store.conn.execute(
+        "SELECT request_id, send_state FROM request "
+        "WHERE send_state IN ('pending','dispatching') ORDER BY created_at, request_id").fetchall()
+    recovered = 0
     for row in rows:
+        rid = row["request_id"]
+        state = row["send_state"]
         try:
-            mark_unknown(store, row["request_id"],
-                         "watchdog_restart: 发送中断，结果未知")
-            # 2.0.9：unknown 的 outcome 是 failed（调用方不能把 unknown 当成功）
-            mark_failure_notice(store, row["request_id"], errors.DELIVERY_UNKNOWN,
-                                "进程重启：发送中断，结果未知")
+            if state == PENDING:
+                msg = "watchdog_restart: 请求已登记但尚未开始投递，未自动重发"
+                mark_failed(store, rid, msg, failure_code=errors.DELIVERY_NOT_STARTED)
+                mark_failure_notice(store, rid, errors.DELIVERY_NOT_STARTED,
+                                    "进程重启：请求尚未开始投递，未自动重发")
+            else:
+                mark_unknown(store, rid, "watchdog_restart: 发送中断，结果未知")
+                # 2.0.9：unknown 的 outcome 是 failed（调用方不能把 unknown 当成功）
+                mark_failure_notice(store, rid, errors.DELIVERY_UNKNOWN,
+                                    "进程重启：发送中断，结果未知")
+            recovered += 1
         except errors.AppError:
             pass
-    if rows:
+    if recovered:
         from . import logx
-        logx.log("request.recover", "重启恢复：%d 条 dispatching 转 unknown" % len(rows))
-    return len(rows)
+        logx.log("request.recover", "重启恢复：%d 条 pending/dispatching 已落明确失败" % recovered)
+    return recovered
 
 
 def _set_failure_fields(store: st.Store, request_id: str, code: str, message: str) -> None:
     """补齐失败的 failed_at / failure_code（mark_* 已写过就保留原值）。"""
     ts = st.now_ms()
-    store.conn.execute(
-        "UPDATE request SET outcome='failed', failed_at=COALESCE(failed_at,?), "
-        "failure_code=COALESCE(failure_code,?), updated_at=? WHERE request_id=?",
-        (ts, (code or "")[:64] or None, ts, request_id))
-    store.conn.commit()
+    with store.tx() as c:
+        row = c.execute("SELECT outcome, upstream_error FROM request WHERE request_id=?",
+                        (request_id,)).fetchone()
+        if row is None or row["outcome"] == OUTCOME_COMPLETED:
+            return
+        c.execute(
+            "UPDATE request SET outcome='failed', failed_at=COALESCE(failed_at,?), "
+            "failure_code=COALESCE(failure_code,?), "
+            "upstream_error=COALESCE(upstream_error,?), updated_at=? WHERE request_id=?",
+            (ts, (code or "")[:64] or None, message, ts, request_id))
 
 
 def mark_failure_notice(store: st.Store, request_id: str, code: str, message: str) -> None:
@@ -275,45 +309,108 @@ def failure_of_evidence(evidence: dict | None) -> tuple:
     return code_out, msg_out
 
 
-def sync_outcome(store: st.Store, request_id: str) -> dict | None:
-    """证据写入后同步 request.outcome（同一事务内的幂等更新，只升不降）。
+def _acked_at(store: st.Store, request_id: str):
+    try:
+        arow = store.conn.execute(
+            "SELECT acked_at FROM pending_notify WHERE request_id=?", (request_id,)).fetchone()
+        return arow["acked_at"] if arow is not None else None
+    except Exception:  # noqa: BLE001 旧库/异常结构不阻断原有同步逻辑
+        return None
 
-    2.0.9 修复：判定 failed 的同时，从 evidence.reason.error 提取真实的
-    upstream_error 与 failure_code 一并落库（旧的实现只写 outcome/failed_at，
-    导致 upstreamError 恒为 null——反馈 WD-014 的原样）。
-    一旦写下了真值就不再用后续更弱的值覆盖（COALESCE 语义）。
-    """
-    row = get(store, request_id)
+
+def _acked_at_conn(c, request_id: str):
+    arow = c.execute("SELECT acked_at FROM pending_notify WHERE request_id=?",
+                     (request_id,)).fetchone()
+    return arow["acked_at"] if arow is not None else None
+
+
+def _evidence_dict(row) -> dict | None:
     if not row:
         return None
-    ev = evidence_get(store, request_id)
+    d = dict(row)
+    reason = None
+    if d.get("reason_json"):
+        try:
+            reason = json.loads(d["reason_json"])
+        except ValueError:
+            reason = {"raw": d["reason_json"]}
+    return {"requestId": d["request_id"], "admissionSeq": d["admission_seq"],
+            "turn": d["turn"], "turnStartSeq": d["turn_start_seq"],
+            "turnEndSeq": d["turn_end_seq"], "reason": reason,
+            "association": d["association"], "observedAt": d["observed_at"]}
+
+
+def _evidence_rank(evidence: dict | None) -> int:
+    """证据强度：终态原因 > 有 turnEnd > 部分证据 > 空弱证据。"""
+    if not evidence:
+        return -1
+    reason = evidence.get("reason")
+    kind = reason.get("kind") if isinstance(reason, dict) else None
+    if evidence.get("turnEndSeq") is not None and kind in ("completed", "error", "aborted"):
+        return 3
+    if evidence.get("turnEndSeq") is not None:
+        return 2
+    if kind is not None or evidence.get("turnStartSeq") is not None:
+        return 1
+    return 0
+
+
+def _sync_outcome_tx(store: st.Store, c, request_id: str):
+    """在调用方事务内重读 request/evidence/ACK 并同步 outcome。
+
+    终态一旦落定不可回退/翻案；已确认的通知不改写。返回 (row, changed_outcome)。
+    """
+    row = c.execute("SELECT * FROM request WHERE request_id=?", (request_id,)).fetchone()
+    if row is None:
+        return None, None
+    ev = _evidence_dict(c.execute(
+        "SELECT * FROM request_evidence WHERE request_id=?", (request_id,)).fetchone())
+    cur = _outcome_of(dict(row))
+    acked = _acked_at_conn(c, request_id)
+    if cur in (OUTCOME_COMPLETED, OUTCOME_FAILED):
+        if cur == OUTCOME_FAILED:
+            code, message = failure_of_evidence(ev)
+            if code or message:
+                c.execute(
+                    "UPDATE request SET upstream_error=COALESCE(upstream_error,?),"
+                    "failure_code=COALESCE(failure_code,?),updated_at=? WHERE request_id=?",
+                    (message, code, st.now_ms(), request_id))
+        new_row = dict(c.execute("SELECT * FROM request WHERE request_id=?",
+                                 (request_id,)).fetchone())
+        return new_row, None
+    if acked is not None:
+        return dict(row), None
     target = outcome_of_state(row["send_state"], ev)
-    cur = _outcome_of(row)
-    # 已 failed 的不能因为 later 的 completed 证据被翻案（失败是终态）
-    if cur == OUTCOME_FAILED and target != OUTCOME_FAILED:
-        # 但证据里的错误值仍要补齐（旧行可能只有 outcome 没有 error）
-        if target is not None:
-            _fill_failure_detail(store, request_id, ev)
-        return get(store, request_id)
-    if cur == target and cur != OUTCOME_FAILED:
-        return row
+    if target == cur:
+        return dict(row), None
     ts = st.now_ms()
-    code, message = failure_of_evidence(ev)
-    with store.tx() as c:
-        if target == OUTCOME_FAILED:
-            c.execute(
-                "UPDATE request SET outcome=?,updated_at=?,failed_at=COALESCE(failed_at,?),"
-                "upstream_error=COALESCE(upstream_error,?),"
-                "failure_code=COALESCE(failure_code,?) WHERE request_id=?",
-                (target, ts, ts, message, code, request_id))
-        else:
-            c.execute("UPDATE request SET outcome=?,updated_at=? WHERE request_id=?",
-                      (target, ts, request_id))
-    # 2.0.9 修复：失败通知必须在这里也触发一次。
-    # 起因：真 402 是「send 成功入队 → 之后 observe 读证据才发现失败」，
-    # 而 _notify_failure 只挂在 send 的异常分支上，于是 recentFailures 与收件箱系统留言都是空的。
     if target == OUTCOME_FAILED:
-        _notice(store, request_id, code, message)
+        code, message = failure_of_evidence(ev)
+        c.execute(
+            "UPDATE request SET outcome=?,updated_at=?,failed_at=COALESCE(failed_at,?),"
+            "upstream_error=COALESCE(upstream_error,?),"
+            "failure_code=COALESCE(failure_code,?) WHERE request_id=?",
+            (target, ts, ts, message, code, request_id))
+    elif target == OUTCOME_COMPLETED:
+        c.execute("UPDATE request SET outcome=?,updated_at=? WHERE request_id=?",
+                  (target, ts, request_id))
+    new_row = dict(c.execute("SELECT * FROM request WHERE request_id=?",
+                             (request_id,)).fetchone())
+    return new_row, (target if target in (OUTCOME_COMPLETED, OUTCOME_FAILED) else None)
+
+
+def sync_outcome(store: st.Store, request_id: str) -> dict | None:
+    """证据写入后同步 request.outcome（受保护事务内重读、只升不降）。"""
+    with store.tx() as c:
+        row, _changed = _sync_outcome_tx(store, c, request_id)
+    if row is None:
+        return None
+    # 失败通知在事务提交后写，避免嵌套事务/长时间持锁。
+    if row.get("outcome") == OUTCOME_FAILED:
+        ev = evidence_get(store, request_id)
+        code, message = failure_of_evidence(ev)
+        _notice(store, request_id, code or row.get("failure_code"),
+                message or row.get("upstream_error"))
     return get(store, request_id)
 
 
@@ -330,59 +427,53 @@ def _notice(store: st.Store, request_id: str, code: str | None, message: str | N
         pass
 
 
-def _fill_failure_detail(store: st.Store, request_id: str, evidence: dict | None) -> None:
-    """只补 upstream_error / failure_code（不动 outcome），用于历史行补齐。"""
-    code, message = failure_of_evidence(evidence)
-    if not code and not message:
-        return
-    store.conn.execute(
-        "UPDATE request SET upstream_error=COALESCE(upstream_error,?),"
-        "failure_code=COALESCE(failure_code,?),updated_at=? WHERE request_id=?",
-        (message, code, st.now_ms(), request_id))
-    store.conn.commit()
-
-
 # ---------- evidence ----------
 
 def evidence_upsert(store: st.Store, request_id: str, admission_seq: int | None,
                     turn: int | None, turn_start_seq: int | None, turn_end_seq: int | None,
                     reason: dict | None, association: str) -> dict:
+    """证据与 outcome 在同一受保护事务内更新；弱/迟到证据不覆盖终态与已确认快照。"""
     ts = st.now_ms()
     reason_json = json.dumps(reason, ensure_ascii=False) if reason is not None else None
-    store.conn.execute(
-        "INSERT INTO request_evidence(request_id,admission_seq,turn,turn_start_seq,turn_end_seq,"
-        "reason_json,association,observed_at) VALUES(?,?,?,?,?,?,?,?) "
-        "ON CONFLICT(request_id) DO UPDATE SET admission_seq=excluded.admission_seq,"
-        "turn=excluded.turn,turn_start_seq=excluded.turn_start_seq,"
-        "turn_end_seq=excluded.turn_end_seq,reason_json=excluded.reason_json,"
-        "association=excluded.association,observed_at=excluded.observed_at",
-        (request_id, admission_seq, turn, turn_start_seq, turn_end_seq, reason_json,
-         association, ts))
-    store.conn.commit()
-    # 2.0.9：证据是 outcome 的唯一来源，写证据就顺手抬 outcome
-    try:
-        sync_outcome(store, request_id)
-    except Exception:  # noqa: BLE001 outcome 同步失败不能让证据查询失败
-        pass
-    return evidence_get(store, request_id)
+    new_ev = {"turnEndSeq": turn_end_seq, "turnStartSeq": turn_start_seq, "reason": reason}
+    with store.tx() as c:
+        req = c.execute("SELECT * FROM request WHERE request_id=?", (request_id,)).fetchone()
+        existing = _evidence_dict(c.execute(
+            "SELECT * FROM request_evidence WHERE request_id=?", (request_id,)).fetchone())
+        acked = _acked_at_conn(c, request_id)
+        cur_outcome = _outcome_of(dict(req)) if req is not None else None
+        ignore = False
+        if acked is not None:
+            ignore = True  # 已确认通知的 outcome/证据/ackedAt 一律冻结
+        elif cur_outcome in (OUTCOME_COMPLETED, OUTCOME_FAILED):
+            ignore = True  # 终态不可被迟到证据改写/翻案
+        elif existing is not None and _evidence_rank(existing) > _evidence_rank(new_ev):
+            ignore = True  # 弱证据不得覆盖更完整证据
+        if not ignore:
+            c.execute(
+                "INSERT INTO request_evidence(request_id,admission_seq,turn,turn_start_seq,"
+                "turn_end_seq,reason_json,association,observed_at) VALUES(?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(request_id) DO UPDATE SET admission_seq=excluded.admission_seq,"
+                "turn=excluded.turn,turn_start_seq=excluded.turn_start_seq,"
+                "turn_end_seq=excluded.turn_end_seq,reason_json=excluded.reason_json,"
+                "association=excluded.association,observed_at=excluded.observed_at",
+                (request_id, admission_seq, turn, turn_start_seq, turn_end_seq, reason_json,
+                 association, ts))
+        row = None
+        if req is not None:
+            row, _changed = _sync_outcome_tx(store, c, request_id)
+    ev_after = evidence_get(store, request_id)
+    if row is not None and row.get("outcome") == OUTCOME_FAILED:
+        code, message = failure_of_evidence(ev_after)
+        _notice(store, request_id, code or row.get("failure_code"),
+                message or row.get("upstream_error"))
+    return ev_after
 
 
 def evidence_get(store: st.Store, request_id: str) -> dict | None:
     row = store.conn.execute("SELECT * FROM request_evidence WHERE request_id=?",
                              (request_id,)).fetchone()
-    if not row:
-        return None
-    d = dict(row)
-    reason = None
-    if d.get("reason_json"):
-        try:
-            reason = json.loads(d["reason_json"])
-        except ValueError:
-            reason = {"raw": d["reason_json"]}
-    return {"requestId": d["request_id"], "admissionSeq": d["admission_seq"],
-            "turn": d["turn"], "turnStartSeq": d["turn_start_seq"],
-            "turnEndSeq": d["turn_end_seq"], "reason": reason,
-            "association": d["association"], "observedAt": d["observed_at"]}
+    return _evidence_dict(row)
 
 
 def public(request: dict | None, evidence: dict | None = None) -> dict | None:

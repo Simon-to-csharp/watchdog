@@ -241,6 +241,25 @@ ROUTE_SPECS = [
          q=[["timeoutSec", "integer", "等待秒数 1–600，默认 60"]],
          resp=["request", "evidence", "coverage", "waitedMs", "timedOut"]),
 
+    # ---------------- 2.1.22 恢复链（#9 #10） ----------------
+    dict(m="GET", t="/v2/notifications/pending", h="h_notifications_pending",
+         auth="session", cap="notifications", data="PendingNotificationsData",
+         sum="列本人未确认终态通知，并分批有时限地观测在途请求",
+         q=[["limit", "integer", "未确认终态页大小 1–100，默认 20"],
+            ["cursor", "string", "上一页 nextCursor"],
+            ["observe", "boolean", "0/1，默认 1：先观测在途项"],
+            ["observeLimit", "integer", "单次最多观测在途项 1–20，默认 5"],
+            ["observeBudgetMs", "integer", "单次观测时间预算 50–5000ms，默认 1500"]],
+         resp=["observedAt", "items", "inflightCount", "unackedCount", "observedCount",
+               "observationCoverage", "observationErrors", "hasMore", "nextCursor", "allClear"]),
+    dict(m="POST", t="/v2/notifications/{requestId}/ack", h="h_notification_ack",
+         auth="session", cap="notifications", data="NotificationAckData",
+         sum="确认本人已终态通知（重复确认幂等）",
+         body=[],
+         resp=["requestId", "outcome", "ackedAt", "alreadyAcked"],
+         errors=[(409, "NOTIFICATION_NOT_READY", "请求尚未终态，暂不能确认",
+                  {"requestId": "req-...", "outcome": "pending"})]),
+
     # ---------------- 2.1.5 新增 ----------------
     # 一键清理：只动可重建内容（旧日志/下载缓存/升级备份），数据库与凭据一律不碰。
     dict(m="POST", t="/v2/maintenance/cleanup", h="h_maintenance_cleanup", auth="session",

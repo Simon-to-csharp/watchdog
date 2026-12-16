@@ -195,6 +195,22 @@ def stage_docs(ver: str) -> None:
     write_buildinfo(ver)
 
 
+def stage_tools() -> None:
+    """2.1.22：派活工具随包——提示词 5.1 节引用的是包内 `_tools\\dispatch.py`。
+
+    只带 dispatch.py；`派活台账.md` 和 `.results\\` 是运行时产物，不进包。
+    缺文件直接失败：漏了它就出现「提示词指向包内不存在的工具」。
+    """
+    src = os.path.join(UPPER, "_tools", "dispatch.py")
+    if not os.path.isfile(src):
+        raise SystemExit("缺派活工具：%s（提示词 5.1 节会引用它，不能漏）" % src)
+    dst_dir = os.path.join(DIST_APP, "_tools")
+    os.makedirs(dst_dir, exist_ok=True)
+    dst = os.path.join(dst_dir, "dispatch.py")
+    shutil.copyfile(src, dst)
+    print("      _tools\\dispatch.py -> _tools/dispatch.py")
+
+
 def write_buildinfo(ver: str) -> None:
     """写包内构建元数据：/v2/meta 的 buildTimeUtc/buildId/sourceBuild 全靠它。
 
@@ -314,6 +330,7 @@ def main(argv=None) -> int:
     if not args.skip_build:
         run_pyinstaller()
     stage_docs(ver)
+    stage_tools()
     count = make_zip(zip_path)
     print("[3/4] ok，写入 %d 个条目" % count)
     verify_zip(zip_path, ver)

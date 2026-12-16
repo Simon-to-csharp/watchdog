@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "DSH 看门狗 2.0 API",
-    "version": "2.1.18",
+    "version": "2.1.22",
     "description": "仅回环访问（127.0.0.1）。免头接口：/status、/openapi.json、/v2/prompts/*。auth=session 的路由缺 X-Wb-Session-Id 返回 401 CLIENT_AUTH_REQUIRED；auth=owner 另需 X-Watchdog-Owner（数据目录 owner.key 的一行）。X-Wb-Session-Id 是调用方标识，不是身份认证。未知路径 404 ROUTE_NOT_FOUND；已知路径方法错 405 METHOD_NOT_ALLOWED；未知查询参数或请求字段 400 UNKNOWN_PARAMETER。"
   },
   "servers": [
@@ -2986,11 +2986,23 @@
             }
           },
           "413": {
-            "description": "PAYLOAD_TOO_LARGE",
+            "description": "EVENT_TOO_LARGE：单条事件超过 maxBytes，无法返回完整记录",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorEnvelope"
+                },
+                "example": {
+                  "ok": false,
+                  "error": {
+                    "code": "EVENT_TOO_LARGE",
+                    "message": "单条事件超过 maxBytes，无法返回完整记录",
+                    "details": {
+                      "seq": 265,
+                      "maxBytes": 1024,
+                      "nextAction": "raise_maxBytes_or_narrow_fields"
+                    }
+                  }
                 }
               }
             }
@@ -3121,7 +3133,7 @@
             "name": "fields",
             "in": "query",
             "required": false,
-            "description": "seq,type,time,data 的逗号子集，默认全部",
+            "description": "seq,type,time,data 的逗号子集，默认全部（只对 shape=events 生效）",
             "schema": {
               "type": "string"
             }
@@ -5814,7 +5826,7 @@
                 },
                 "example": {
                   "ok": true,
-                  "version": "2.1.18"
+                  "version": "2.1.22"
                 }
               }
             }
@@ -6613,6 +6625,397 @@
             "description": "等待秒数 1–600，默认 60",
             "schema": {
               "type": "integer"
+            }
+          }
+        ],
+        "security": [
+          {
+            "WbSession": []
+          }
+        ]
+      }
+    },
+    "/v2/notifications/pending": {
+      "get": {
+        "operationId": "h_notifications_pending",
+        "summary": "列本人未确认终态通知，并分批有时限地观测在途请求",
+        "tags": [
+          "notifications"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功信封",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/PendingNotificationsData"
+                    },
+                    "traceId": {
+                      "type": "string"
+                    },
+                    "requestId": {
+                      "type": "string",
+                      "deprecated": true,
+                      "description": "已弃用：与 traceId 同值的兼容别名，请改用 traceId"
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                    "ok",
+                    "data",
+                    "traceId"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "INVALID_REQUEST / UNKNOWN_PARAMETER / INVALID_ROLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "CLIENT_AUTH_REQUIRED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "ACCESS_DENIED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "REQUEST_NOT_FOUND / ROUTE_NOT_FOUND",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "METHOD_NOT_ALLOWED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "CONFLICT / CLAIM_EXPIRED / IDEMPOTENCY_CONFLICT",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "LEGACY_ENDPOINT_RETIRED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "PAYLOAD_TOO_LARGE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "RATE_LIMITED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "INTERNAL_ERROR",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "UNAVAILABLE / PROMPT_UNAVAILABLE / CONTRACT_UNAVAILABLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "未确认终态页大小 1–100，默认 20",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "上一页 nextCursor",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "observe",
+            "in": "query",
+            "required": false,
+            "description": "0/1，默认 1：先观测在途项",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "observeLimit",
+            "in": "query",
+            "required": false,
+            "description": "单次最多观测在途项 1–20，默认 5",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "observeBudgetMs",
+            "in": "query",
+            "required": false,
+            "description": "单次观测时间预算 50–5000ms，默认 1500",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "security": [
+          {
+            "WbSession": []
+          }
+        ]
+      }
+    },
+    "/v2/notifications/{requestId}/ack": {
+      "post": {
+        "operationId": "h_notification_ack",
+        "summary": "确认本人已终态通知（重复确认幂等）",
+        "tags": [
+          "notifications"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功信封",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/NotificationAckData"
+                    },
+                    "traceId": {
+                      "type": "string"
+                    },
+                    "requestId": {
+                      "type": "string",
+                      "deprecated": true,
+                      "description": "已弃用：与 traceId 同值的兼容别名，请改用 traceId"
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                    "ok",
+                    "data",
+                    "traceId"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "INVALID_REQUEST / UNKNOWN_PARAMETER / INVALID_ROLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "CLIENT_AUTH_REQUIRED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "ACCESS_DENIED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "REQUEST_NOT_FOUND / ROUTE_NOT_FOUND",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "METHOD_NOT_ALLOWED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "NOTIFICATION_NOT_READY：请求尚未终态，暂不能确认",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                },
+                "example": {
+                  "ok": false,
+                  "error": {
+                    "code": "NOTIFICATION_NOT_READY",
+                    "message": "请求尚未终态，暂不能确认",
+                    "details": {
+                      "requestId": "req-...",
+                      "outcome": "pending"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "LEGACY_ENDPOINT_RETIRED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "PAYLOAD_TOO_LARGE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "RATE_LIMITED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "INTERNAL_ERROR",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "UNAVAILABLE / PROMPT_UNAVAILABLE / CONTRACT_UNAVAILABLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "requestId",
+            "in": "path",
+            "required": true,
+            "description": "路径参数 requestId",
+            "schema": {
+              "type": "string"
             }
           }
         ],
@@ -8856,6 +9259,34 @@
           "groups"
         ]
       },
+      "NotificationAckData": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "completed",
+              "failed"
+            ]
+          },
+          "ackedAt": {
+            "type": "integer"
+          },
+          "alreadyAcked": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "requestId",
+          "outcome",
+          "ackedAt",
+          "alreadyAcked"
+        ]
+      },
       "Onboarding": {
         "type": "object",
         "properties": {
@@ -8955,6 +9386,196 @@
           "items"
         ]
       },
+      "PendingNotificationItem": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          },
+          "clientMessageId": {
+            "type": "string"
+          },
+          "instanceId": {
+            "type": "string"
+          },
+          "dshSessionId": {
+            "type": "string"
+          },
+          "workspaceId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dshPromptRequestId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sendState": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "dispatching",
+              "accepted",
+              "failed",
+              "unknown"
+            ]
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "completed",
+              "failed"
+            ]
+          },
+          "createdAt": {
+            "type": "integer"
+          },
+          "updatedAt": {
+            "type": "integer"
+          },
+          "acceptedAt": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "failedAt": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "failureCode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "upstreamError": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resultLocator": {
+            "type": "object",
+            "properties": {
+              "requestId": {
+                "type": "string"
+              },
+              "instanceId": {
+                "type": "string"
+              },
+              "dshSessionId": {
+                "type": "string"
+              },
+              "dshPromptRequestId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "requestId",
+              "instanceId",
+              "dshSessionId"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "requestId",
+          "clientMessageId",
+          "instanceId",
+          "dshSessionId",
+          "sendState",
+          "outcome",
+          "createdAt",
+          "updatedAt",
+          "resultLocator"
+        ]
+      },
+      "PendingNotificationsData": {
+        "type": "object",
+        "properties": {
+          "observedAt": {
+            "type": "integer"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PendingNotificationItem"
+            }
+          },
+          "inflightCount": {
+            "type": "integer"
+          },
+          "unackedCount": {
+            "type": "integer"
+          },
+          "observedCount": {
+            "type": "integer"
+          },
+          "observationCoverage": {
+            "type": "string",
+            "enum": [
+              "complete",
+              "partial",
+              "unavailable",
+              "skipped"
+            ]
+          },
+          "observationErrors": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "requestId": {
+                  "type": "string"
+                },
+                "code": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "requestId",
+                "code"
+              ]
+            }
+          },
+          "hasMore": {
+            "type": "boolean"
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "allClear": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "observedAt",
+          "items",
+          "inflightCount",
+          "unackedCount",
+          "observedCount",
+          "observationCoverage",
+          "observationErrors",
+          "hasMore",
+          "nextCursor",
+          "allClear"
+        ]
+      },
       "PromptData": {
         "type": "object",
         "properties": {
@@ -8984,22 +9605,7 @@
             "type": "boolean"
           },
           "onboarding": {
-            "type": "object",
-            "properties": {
-              "required": {
-                "type": "boolean"
-              },
-              "role": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "additionalProperties": false,
-            "required": [
-              "required"
-            ]
+            "$ref": "#/components/schemas/Onboarding"
           },
           "sections": {
             "type": "array",
@@ -9286,12 +9892,22 @@
               "completed",
               "failed"
             ]
+          },
+          "sessionUsage": {
+            "$ref": "#/components/schemas/SessionUsage"
+          },
+          "hints": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         },
         "additionalProperties": false,
         "required": [
           "request",
-          "replayed"
+          "replayed",
+          "sessionUsage"
         ]
       },
       "SessionCreateData": {

@@ -1,8 +1,8 @@
 {
-  "version": "2.1.21",
-  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.21/DSH-Watchdog_V2.1.21.zip",
-  "sha256": "a917d1495c67d001d6baaf501bccba118e30eedb7b603322c9cb9dc1450b396e",
-  "size": 32028951,
-  "notes": "下载超时改无数据停滞语义：慢网只要还有数据就不判超时，连续无数据才换源；加 30 分钟硬上限兜底。",
+  "version": "2.1.22",
+  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.22/DSH-Watchdog_V2.1.22.zip",
+  "sha256": "b025e4425f4e078b4cfc990cdb74e7fe0ab285ac9534e5bcb9b884021044c11a",
+  "size": 32225474,
+  "notes": "会话用量快照与长文本软提示（send 带 sessionUsage/hints）；派活工具 dispatch.py 随包并与两份提示词统一单入口（--wait/--check/--resume/--ack）；漏单根治：schema 6 + pending/ack 恢复链，客户端消失后可按身份取回结果；事件去重与长历史恢复扫描。",
   "minVersion": "2.0.12"
 }

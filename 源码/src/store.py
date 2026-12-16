@@ -16,7 +16,8 @@ from . import errors, logx, paths, roles as rolesx
 
 # 2.0.7：只新增表/索引，不改既有列语义。schema 修订号从 1 升到 2。
 # 2.1.17：新增 session_usage（会话用量观测摘要），schema 4 → 5。迁移只建表，不动既有列。
-SCHEMA_VERSION = 5
+# 2.1.22：新增 pending_notify（派活方待收结果），schema 5 → 6。只建新表与索引，不改既有列。
+SCHEMA_VERSION = 6
 DEFAULT_IDLE_TIMEOUT_MS = 10 * 60 * 1000  # 规格 §1：默认空闲 10 分钟
 BACKUP_KEEP = 5
 
@@ -140,6 +141,23 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_request_prompt
   WHERE dsh_prompt_request_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ix_request_state ON request (send_state);
 CREATE INDEX IF NOT EXISTS ix_request_wb ON request (wb_session_id, created_at, request_id);
+
+-- 2.1.22 恢复链：一条请求一条待通知记录（request_id 唯一），归属派活身份。
+-- 终态复用 request.outcome，不复制第二套状态；acked_at 只允许 NULL → 时间戳。
+CREATE TABLE IF NOT EXISTS pending_notify (
+  request_id        TEXT PRIMARY KEY REFERENCES request(request_id),
+  wb_session_id     TEXT NOT NULL,
+  created_at        INTEGER NOT NULL,
+  acked_at          INTEGER,
+  last_observe_at   INTEGER,
+  observe_attempts  INTEGER NOT NULL DEFAULT 0,
+  observe_before_seq INTEGER,
+  observe_scan_done INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS ix_pending_notify_owner
+  ON pending_notify (wb_session_id, acked_at, request_id);
+CREATE INDEX IF NOT EXISTS ix_pending_notify_observe
+  ON pending_notify (wb_session_id, last_observe_at, created_at, request_id);
 
 CREATE TABLE IF NOT EXISTS request_evidence (
   request_id       TEXT PRIMARY KEY,
@@ -324,6 +342,27 @@ CREATE TABLE IF NOT EXISTS session_usage (
   PRIMARY KEY (instance_id, dsh_session_id)
 );
 """,
+    # 5 → 6（2.1.22）：恢复链待通知表。既有终态不批量弹出；旧 pending 纳入追踪。
+    6: """
+CREATE TABLE IF NOT EXISTS pending_notify (
+  request_id        TEXT PRIMARY KEY REFERENCES request(request_id),
+  wb_session_id     TEXT NOT NULL,
+  created_at        INTEGER NOT NULL,
+  acked_at          INTEGER,
+  last_observe_at   INTEGER,
+  observe_attempts  INTEGER NOT NULL DEFAULT 0,
+  observe_before_seq INTEGER,
+  observe_scan_done INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS ix_pending_notify_owner
+  ON pending_notify (wb_session_id, acked_at, request_id);
+CREATE INDEX IF NOT EXISTS ix_pending_notify_observe
+  ON pending_notify (wb_session_id, last_observe_at, created_at, request_id);
+INSERT OR IGNORE INTO pending_notify(request_id, wb_session_id, created_at)
+SELECT request_id, wb_session_id, created_at
+FROM request
+WHERE outcome = 'pending';
+""",
 }
 
 # 3 → 4 需要新增的列：(表, 列, 定义)。已存在就跳过，所以重复执行安全。
@@ -493,44 +532,57 @@ def _run_script(conn: sqlite3.Connection, sql: str) -> None:
 
 
 def init_db(conn: sqlite3.Connection, db_path: str | None = None) -> None:
-    """建表 + 增量迁移。迁移前必须备份成功，否则拒绝启动。"""
+    """建表 + 增量迁移。迁移前必须备份成功，否则拒绝启动。
+
+    2.1.22：先读旧版本并在任何 DDL/结构变更前备份（备份保留原始旧库结构）；
+    新建库没有 schema_meta，直接建表并写当前版本。
+    """
+    try:
+        have = schema_version(conn)
+    except sqlite3.Error:
+        have = None
+    if have is not None and have > SCHEMA_VERSION:
+        raise errors.AppError(503, errors.STORE_UNAVAILABLE,
+                              "数据库版本比程序新：%s > %s" % (have, SCHEMA_VERSION))
+    if have is not None and have < SCHEMA_VERSION:
+        path = db_path or paths.db_path()
+        backup_db(conn, path, have, SCHEMA_VERSION)
     conn.executescript(DDL)
-    have = schema_version(conn)
+    # 2.1.22 返工：未发布期间 schema 6 夹具可能缺少长历史推进列；按需补齐，幂等。
+    existing_pn_cols = _table_columns(conn, "pending_notify")
+    for col, ddl in (("observe_before_seq", "INTEGER"),
+                     ("observe_scan_done", "INTEGER NOT NULL DEFAULT 0")):
+        if col not in existing_pn_cols:
+            conn.execute("ALTER TABLE pending_notify ADD COLUMN %s %s" % (col, ddl))
     if have is None:
         conn.execute("INSERT INTO schema_meta(key,value) VALUES('version',?)",
                      (str(SCHEMA_VERSION),))
-    else:
-        if have > SCHEMA_VERSION:
+    elif have < SCHEMA_VERSION:
+        try:
+            with _Tx(conn, threading.RLock(), threading.local()):
+                for ver in range(have + 1, SCHEMA_VERSION + 1):
+                    if ver == 4:
+                        # 先补列（可重入），再建表建索引，再回填——全在同一个事务里
+                        _add_missing_columns(conn)
+                    sql = MIGRATIONS.get(ver)
+                    if sql:
+                        _run_script(conn, sql)
+                    if ver == 4:
+                        for stmt in BACKFILL_4:
+                            conn.execute(stmt)
+                conn.execute("UPDATE schema_meta SET value=? WHERE key='version'",
+                             (str(SCHEMA_VERSION),))
+        except sqlite3.Error as e:
             raise errors.AppError(503, errors.STORE_UNAVAILABLE,
-                                  "数据库版本比程序新：%s > %s" % (have, SCHEMA_VERSION))
-        if have < SCHEMA_VERSION:
-            path = db_path or paths.db_path()
-            backup_db(conn, path, have, SCHEMA_VERSION)
-            try:
-                with _Tx(conn):
-                    for ver in range(have + 1, SCHEMA_VERSION + 1):
-                        if ver == 4:
-                            # 先补列（可重入），再建表建索引，再回填——全在同一个事务里
-                            _add_missing_columns(conn)
-                        sql = MIGRATIONS.get(ver)
-                        if sql:
-                            _run_script(conn, sql)
-                        if ver == 4:
-                            for stmt in BACKFILL_4:
-                                conn.execute(stmt)
-                    conn.execute("UPDATE schema_meta SET value=? WHERE key='version'",
-                                 (str(SCHEMA_VERSION),))
-            except sqlite3.Error as e:
-                raise errors.AppError(503, errors.STORE_UNAVAILABLE,
-                                      "数据库迁移失败（已保留备份，进程退出不开放 HTTP）：%s" % e,
-                                      {"fromVersion": have, "toVersion": SCHEMA_VERSION})
-            # 迁移后自证：结构真的到位、版本号真的写了
-            if schema_version(conn) != SCHEMA_VERSION:
-                raise errors.AppError(503, errors.STORE_UNAVAILABLE,
-                                      "数据库迁移后版本号未写入，已阻止启动",
-                                      {"expected": SCHEMA_VERSION})
-            logx.log("db.migrate", "数据库已迁移", fromVersion=have,
-                     toVersion=SCHEMA_VERSION)
+                                  "数据库迁移失败（已保留备份，进程退出不开放 HTTP）：%s" % e,
+                                  {"fromVersion": have, "toVersion": SCHEMA_VERSION})
+        # 迁移后自证：结构真的到位、版本号真的写了
+        if schema_version(conn) != SCHEMA_VERSION:
+            raise errors.AppError(503, errors.STORE_UNAVAILABLE,
+                                  "数据库迁移后版本号未写入，已阻止启动",
+                                  {"expected": SCHEMA_VERSION})
+        logx.log("db.migrate", "数据库已迁移", fromVersion=have,
+                 toVersion=SCHEMA_VERSION)
     # 迁移（或首次建库）完成后，补建依赖新列的索引；幂等
     for stmt in POST_DDL_INDEXES:
         try:
@@ -548,28 +600,114 @@ def init_db(conn: sqlite3.Connection, db_path: str | None = None) -> None:
             (DEFAULT_IDLE_TIMEOUT_MS, now_ms()))
 
 
-class _Tx:
-    # 2.1.18：本仓库所有 Store 共享单个 sqlite 连接（check_same_thread=False），
-    # 连接级事务不能跨线程并发——两个线程同时 BEGIN IMMEDIATE 会报
-    # "cannot start a transaction within a transaction"。用类级锁把事务段串行化：
-    # observe 的读-改-写由此获得原子性，非事务的 autocommit 单语句不受影响。
-    _lock = threading.Lock()
+class _LockedCursor:
+    """游标代理：execute 之后 fetch/迭代也持有连接锁，避免跨线程交错。"""
 
-    def __init__(self, conn: sqlite3.Connection):
+    def __init__(self, cursor, lock):
+        self._cursor = cursor
+        self._lock = lock
+
+    def fetchone(self):
+        with self._lock:
+            return self._cursor.fetchone()
+
+    def fetchall(self):
+        with self._lock:
+            return self._cursor.fetchall()
+
+    def fetchmany(self, size=None):
+        with self._lock:
+            if size is None:
+                return self._cursor.fetchmany()
+            return self._cursor.fetchmany(size)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        with self._lock:
+            return next(self._cursor)
+
+    def close(self):
+        with self._lock:
+            return self._cursor.close()
+
+    def __getattr__(self, name):
+        return getattr(self._cursor, name)
+
+
+class _LockedConnection:
+    """同一 sqlite 连接的线程安全代理（2.1.22 B3）。
+
+    所有 execute/commit/rollback/executescript 以及游标 fetch 都使用同一把 RLock。
+    _Tx 在整个显式事务期间持有这把锁，因此其他线程无法在事务中间执行语句或 commit。
+    """
+
+    def __init__(self, conn: sqlite3.Connection, lock: threading.RLock):
+        self._conn = conn
+        self._lock = lock
+
+    def execute(self, sql, parameters=()):
+        with self._lock:
+            cur = self._conn.execute(sql, parameters)
+            return _LockedCursor(cur, self._lock)
+
+    def executemany(self, sql, seq_of_parameters):
+        with self._lock:
+            cur = self._conn.executemany(sql, seq_of_parameters)
+            return _LockedCursor(cur, self._lock)
+
+    def executescript(self, sql_script):
+        with self._lock:
+            return self._conn.executescript(sql_script)
+
+    def commit(self):
+        with self._lock:
+            return self._conn.commit()
+
+    def rollback(self):
+        with self._lock:
+            return self._conn.rollback()
+
+    def close(self):
+        with self._lock:
+            return self._conn.close()
+
+    def backup(self, target, *args, **kwargs):
+        with self._lock:
+            return self._conn.backup(target, *args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+class _Tx:
+    """显式事务：与连接代理共用同一把可重入锁，支持同线程嵌套。"""
+
+    def __init__(self, conn: sqlite3.Connection, lock: threading.RLock, state: threading.local):
         self.conn = conn
+        self._lock = lock
+        self._state = state
 
     def __enter__(self):
         self._lock.acquire()
+        depth = getattr(self._state, "depth", 0)
         try:
-            self.conn.execute("BEGIN IMMEDIATE")
+            if depth == 0:
+                self.conn.execute("BEGIN IMMEDIATE")
+            self._state.depth = depth + 1
         except Exception:
-            self._lock.release()
+            if depth == 0:
+                self._lock.release()
             raise
         return self.conn
 
     def __exit__(self, et, ev, tb):
         try:
-            self.conn.execute("COMMIT" if et is None else "ROLLBACK")
+            depth = getattr(self._state, "depth", 1) - 1
+            self._state.depth = depth
+            if depth == 0:
+                self.conn.execute("COMMIT" if et is None else "ROLLBACK")
         finally:
             self._lock.release()
         return False
@@ -580,9 +718,12 @@ class Store:
 
     def __init__(self, conn: sqlite3.Connection | None = None, path: str | None = None):
         self.path = path or paths.db_path()
-        self.conn = conn or connect(self.path)
+        self._raw_conn = conn or connect(self.path)
         self._own = conn is None
-        init_db(self.conn, self.path)
+        self._lock = threading.RLock()
+        self._tx_state = threading.local()
+        init_db(self._raw_conn, self.path)
+        self.conn = _LockedConnection(self._raw_conn, self._lock)
 
     def close(self) -> None:
         if self._own:
@@ -598,7 +739,7 @@ class Store:
         self.close()
 
     def tx(self):
-        return _Tx(self.conn)
+        return _Tx(self._raw_conn, self._lock, self._tx_state)
 
     # ---------- config ----------
 

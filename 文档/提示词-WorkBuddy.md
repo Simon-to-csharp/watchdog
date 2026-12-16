@@ -52,16 +52,11 @@ curl -s -X POST http://127.0.0.1:{port}/v2/sessions \
 
 新建 DSH 会话后，第一条投递只发送提示词学习与 `[ACK]` 请求，并携带本次建会话返回的 `leaseId` 和 `generation`。收到明确 `[ACK]` 后，再用第二条独立投递发送任务正文；不得把“先 ACK”和任务正文放在同一条投递中。若 ACK 未到，按 wait/状态事实继续核查，不把沉默视为 ACK。
 
-## 4. 给 DSH 派活
+## 4. 给 DSH 派活的载荷长什么样
 
-```bash
-curl -s -X POST http://127.0.0.1:{port}/v2/send \
-  -H "X-Wb-Session-Id: <你的会话 id>" \
-  -H "content-type: application/json" \
-  --data-binary @message.json
-```
+**派活命令只有一个入口，见第 5 节（`dispatch.py … --wait`）。本节只说明工具内部提交的字段，供你核对任务 JSON，不要照着本节手写裸 `curl`。**
 
-`message.json` 使用 UTF-8：
+工具发出去的请求体（UTF-8）：
 
 ```json
 {
@@ -75,25 +70,29 @@ curl -s -X POST http://127.0.0.1:{port}/v2/send \
 }
 ```
 
-`clientMessageId` 用于幂等。`sendState: accepted` 只表示消息入队，不表示 DSH 已处理成功。
+`clientMessageId` 用于幂等：同身份同键同正文重放返回原 `requestId`，同键异正文 409 `IDEMPOTENCY_CONFLICT`。`sendState: accepted` 只表示消息入队，不表示 DSH 已处理成功。
 
-## 5. 派活之后必须立刻在后台挂着等 DSH 回复
+## 5. 派活、跟踪与确认（唯一入口）
 
-# 这是硬性协作要求
-
-**POST `/v2/send` 拿到 `requestId` 后，必须立刻以「后台任务」方式启动 `GET /v2/requests/{id}/wait`。不许让当前这轮对话停下来等，也不许发完就走、等下一轮对话再顺便查看。**
-
-- **后台 = 不占前台**：等待期间本会话必须能继续接收用户的指令、继续和用户对话。禁止用前台阻塞式 `curl` 死等，禁止在回复里写“我等一下结果”再干等。用户要的效果是：任务在后台跑着，聊天照常进行。
-- **超时不是失败**：`timeoutSec` 范围 1–600。返回 `timedOut=true` 只表示这一段没等到，必须立刻再挂同一个 wait，直到拿到终态。建议一轮定 300 秒，两轮覆盖一次常见长任务。
-- **双轨盯单**：只挂 `wait` 不够——前台等待被系统转后台后可能没人看。同一个 `requestId` 另起一个轮询 `GET /v2/requests/{id}` 的盯单任务（间隔 60 秒左右），任一拿到终态即收。此条来自交接文档 2.2 节的实测教训（“只做①不做②，就是我这次犯的错”）。
-- **终态到达要主动报**：后台任务拿到终态后先判读再向用户汇报；不许把“后台已完成”当成“已经汇报过”。
-
-示例（作为后台任务运行，不阻塞对话）：
+**派活只走这一个入口：**
 
 ```bash
-curl -s -H "X-Wb-Session-Id: <你的会话 id>" \
-  "http://127.0.0.1:{port}/v2/requests/<requestId>/wait?timeoutSec=300"
+python {dispatchTool} <任务.json> <标签> --wait --port {port} --session <你的 WorkBuddy 会话 id>
 ```
+
+`{dispatchTool}` 由看门狗按当前安装根在运行时给出，已带引号；工具根是 `{toolRoot}`，台账和结果文件都在工具同级的 `_tools\` 目录下，工具自己按脚本位置定位文件，不依赖开发机路径、也不要自己拼路径。`--wait` 必填，漏传会在发送前退出 2，零发送。
+
+- **以后台任务方式运行这条命令**（Bash 工具 `run_in_background`），不要在前台阻塞死等，也不要另起裸 `curl`、`wait` 或轮询任务。发任务、等到终态、记账都在同一段代码里，物理上无法只做一半。
+- **一次只派一件。** 要连发多条（交接摘要 + 任务、或两个会话并行），每条单独调一次 dispatch；同一会话有依赖时先等前一条终态再发下一条。
+- **不许用裸 curl 派活。** 裸 curl 不记账也不等结果，它就是漏挂的来源。**也不要在同一个 `requestId` 上再挂第二条轮询命令**——派活与等待已在同一条命令里，再挂一条只会重复查同一请求。
+- **每轮回复前跑一次检查：** `python {dispatchTool} --check --port {port} --session <你的 WorkBuddy 会话 id>`。退出码：`2` 异常或无法核实 > `1` 有终态待确认 > `3` 仅跟踪中 > `0` 全清（优先级从左到右）。空账也会查服务端；本地账已有终态也仍查通知回执。**不要用「台账行数 == 结果文件数」判断**——正常等待中的任务本来就没有结果文件，这条自检既误报也漏报。
+- **中断才用 `--resume`。** `--wait` 进程异常退出或返回 3 后再用 `python {dispatchTool} --resume --port {port} --session <你的 WorkBuddy 会话 id>`：从台账挑本人非终态记录续查，并按原身份+幂等键核对缺 ID 的旧账；找不到或匹配多个就列「待核实」，绝不盲发。连续执行不会重复发送。
+- **读到结果或失败详情后再显式确认。** `python {dispatchTool} --ack <requestId> --port {port} --session <你的 WorkBuddy 会话 id>`。`--wait`、`--check`、`--resume` 都不自动确认；写文件、打印、GET 查询都不算收悉。确认只表示你已读到看门狗的结果，不代表业务验收通过。
+- **查单个结果**读工具同级的 `.results\<requestId>.json`（只有终态才落盘）。要看 DSH 实际说了什么，查 `GET /v2/session/events`。
+
+台账按**派活身份**分区：同一台机器上多个 WorkBuddy 会话各记各的账，先按身份 + 幂等键关联，拿到 `requestId` 后按请求去重。旧账没有归属时，工具会先用服务端能证明归属的方式核实（拿 `requestId` 查详情、或按幂等键查历史）；核实不了就列「待核实」，绝不按猜测合并、绝不盲发。
+
+`/v2/send` 成功响应（首次和幂等重放）都会带 `sessionUsage`（该请求所属实例和会话的只读用量缓存：`observedEventCount`、`observedPayloadBytes`、`warningStage`、`coverage`、`lastObservedAt`）和 `hints` 数组；`hints` 是软提示（`text` 的 UTF-8 编码超过 4096 字节、或用量到阶段 2），不阻断发送，两条同时命中时两条各出现一次。摘要只代表看门狗已观测到的部分，不宣称实时，也不等同于模型 token。额度/余量以供应商为准，看门狗不推算。
 
 分层判断状态：`sendState=accepted` 仅表示上游受理；请求的 `outcome` 表示本请求在看门狗侧的结果；关联事件 `reason.kind=completed` 表示 DSH 这一轮结束。三者不得互相替代。只有读取对应请求的终态证据并检查交付内容后，才判断任务是否完成；遇到 `error`、`aborted`、`unconfirmed` 或证据缺失时如实报告其状态。失败查看 `failureCode`、`evidence.reason.error.message` 和 `upstreamError`。
 
@@ -139,7 +138,7 @@ curl -s -X POST -H "X-Wb-Session-Id: <你的会话 id>" \
 - 11. 区分真问题、表述偏好、边界争议。反馈分三类：真缺陷（可复现、有证据）、表述偏好（换个说法不影响事实）、边界争议（规则本身没定）；不把偏好或边界争议报成缺陷，也不把缺陷降级成偏好。
 - 12. 自己判错单列承认错因。自己此前的判断被推翻时，单独列「更正」条目：原结论、错在哪、新结论与依据；不用模糊措辞掩盖事实错误。
 
-**一事一会话（C 规则）：** 一个任务一个会话；确需复用旧会话时，先投一条不超过 300 字的交接摘要（目标 / 已完成 / 卡点 / 下一步 / 需要对方做什么），不要指望模型自己还记得。可用 `GET /v2/sessions/usage`（`observe=1`）查看会话事件数、观测字节和轮次；事件 ≥ 3,000 或字节 ≥ 6 MiB、或 ≥ 5,000 / 10 MiB 时会软提醒（每阶段只提醒一次）。这些是看门狗侧观测值，与模型 token / 上下文窗口无等价关系；新议题另开会话不会清除旧会话已累积的上下文。
+**一事一议（C 规则）：** 一个议题 = 一个思考会话 + 一个编码会话；同议题后续追问、返工继续用同一个（不新开，保缓存命中、不丢上下文）；换议题才新开；不按握手次数或消息条数硬切。到提醒阶段再评估切换，切前给 ≤300 字交接摘要（目标 / 已完成 / 卡点 / 下一步 / 需要对方做什么）。看门狗不会自动新开会话。可用 `GET /v2/sessions/usage`（`observe=1`）查看会话事件数、观测字节和轮次；事件 ≥ 3,000 或字节 ≥ 6 MiB 进入提醒阶段 1，≥ 5,000 或 10 MiB 进入阶段 2，每阶段只提醒一次。`/v2/send` 响应里的 `sessionUsage` 就是同一份只读缓存（字段相同，不另存第二份），`hints` 是它的软提示。这些是看门狗侧观测值，与模型 token / 上下文窗口无等价关系；新议题另开会话不会清除旧会话已累积的上下文。
 
 **协作规矩第 7 条：主动反馈，用户点头后再升级。** DSH、WorkBuddy 和使用看门狗的开发者 AI 都有权主动提需求。开发者自己使用时也要积累反馈，让这个给 AI 用的工具真正用得顺手。
 遇到不顺手的地方就说出来，别默认对方已经知道，也别只绕过去。写清「哪一步或哪个接口不顺手」和「想要什么效果」。
@@ -154,13 +153,29 @@ AI 在使用看门狗过程中，可主动提出「可沉淀的协作规则」�
 ## 9. 踩坑清单
 
 - 建会话后直接派活。首条投递只发提示词学习与 `[ACK]` 请求（带 leaseId 和 generation），收到明确 `[ACK]` 后再用第二条投递派任务正文。
-- 派活后不挂后台 wait。必须立即等待，不许发完就走。
+- 派活不走 `dispatch.py --wait`、漏传 `--wait`，或另写裸 curl / 轮询。派活只走第 5 节单入口；中断返回 3 用 `--resume`，每轮回复前 `--check`，读到结果后显式 `--ack`。
 - 用 `sendState` 或单条消息判断完成。要按 `outcome` / `evidence.reason.kind` 分层判读，综合交付物确认。
 - 只看 peek 或只看 state 计数。使用 claim，并带 `includeUnassigned:true`。
 - claim 后漏 ack。消息会停在 claimed 直到租约过期。
 - 把 7789 当默认端口。2.0 永不使用 7789。
 - 指定端口被占后自行顺延。应报告 409。
-- 取会话事件：**先带 `sinceSeq` 取增量**；首次或要复盘再显式放大 `maxBytes`。默认只给最近 50 条 / 64KB；要全量就传 `maxBytes=0`。`afterSeq` 已废弃，不要再用。
+- 取会话事件：**必须按 `(instanceId, dshSessionId)` 保存游标；已有游标时必须传 `sinceSeq`。**
+
+  **硬步骤（每实例、每会话一份游标）：**
+  1. 先读本地保存的游标；首次没有游标时，不传 `sinceSeq` 取默认尾页（最新 50 条 / 64KB），保存响应里的 `nextSinceSeq`。
+  2. 之后每次追新**必须先传** `sinceSeq=<上次保存的 nextSinceSeq>`；不要省略、不要改用 `beforeSeq`/`throughSeq` 代替追新。
+  3. 空页（count=0）是正常行为：`nextSinceSeq` 会回填原游标，游标保持原值，不丢、不清零。
+  4. `truncated=true`（`truncatedBy=records/bytes/upstream`）时，用 `sinceSeq=nextSinceSeq` 继续取，直到 `truncated=false`；不要把截断页当成全部新消息。
+  5. 回查更早历史是独立操作：用 `beforeSeq=<本页最小 seq>` 往回翻，不改追新游标，也不要把旧消息当新消息重复处理。
+
+  **三轮演示（同一实例+会话，无重复）：**
+  ```text
+  首次（无游标）：GET .../session/events?dshSessionId=<sid>              -> 取尾部页，保存 nextSinceSeq=120
+  无新增：        GET .../session/events?dshSessionId=<sid>&sinceSeq=120 -> count=0，nextSinceSeq=120（游标不变）
+  有新增：        GET .../session/events?dshSessionId=<sid>&sinceSeq=120 -> 只返回 121..130，保存 nextSinceSeq=130
+  ```
+
+  默认只给最近 50 条 / 64KB；要全量就传 `maxBytes=0`。`afterSeq` 已废弃，不要再用。
 
   **默认页是尾部窗口。** 不带 `sinceSeq`/`beforeSeq` 时返回的是**会话最新一页**，页内按 seq 升序；`hasMore=true` 表示还有**更早的**，不代表还有更新的。
   - 追新：用 `sinceSeq=nextSinceSeq`；安静会话返回空页是**正确行为**（没有更新的了），不是故障。
@@ -171,24 +186,24 @@ AI 在使用看门狗过程中，可主动提出「可沉淀的协作规则」�
 
   **`fields` 不作用于 records 形状**：`fields` 只对 `shape=events`（投影视图）生效；`shape=records`（或默认）返回**原始记录**，`fields` 被静默忽略，仍返回完整 `{type,event}` 结构。不要用 `fields` 给原始记录减字节——减不了；要减字节请调 `maxBytes` 或改用 `shape=events`。`shape=both` 时分清原始记录与投影两部分。
 
-  三种取法（照抄改 `<sid>` 即可，别在轮询里用第三种；示例里的 `7790` 用运行时真值区块给的 `{port}` 实际值替换）：
+  三种取法（照抄改 `<sid>` 即可，别在轮询里用第三种；示例里的 `{port}` 由运行时真值区块给的实际端口替换）：
 
   ```bash
   # ① 日常轮询（最省）：只取上次之后的新记录（安静时空页=没有更新的，是正常行为）
   curl -s -H "X-Wb-Session-Id: $WB_SESSION_ID" \
-    "http://127.0.0.1:7790/v2/session/events?dshSessionId=<sid>&sinceSeq=<上一轮返回的 nextSinceSeq>"
+    "http://127.0.0.1:{port}/v2/session/events?dshSessionId=<sid>&sinceSeq=<上一轮返回的 nextSinceSeq>"
 
   # ② 第一次接上一个会话（不知道游标）：不传参，默认拿到的是「尾部窗口」——最新 50 条 / 64KB，不是从最早开始的
   curl -s -H "X-Wb-Session-Id: $WB_SESSION_ID" \
-    "http://127.0.0.1:7790/v2/session/events?dshSessionId=<sid>"
+    "http://127.0.0.1:{port}/v2/session/events?dshSessionId=<sid>"
   # 往回翻更早的：beforeSeq=<本页最小 seq>；判断「有没有更早的」看 hasMore
 
   # ③ 复盘/导出/核对历史：显式要全量（长会话可能是十几 MB，别用在轮询里）
   curl -s -H "X-Wb-Session-Id: $WB_SESSION_ID" \
-    "http://127.0.0.1:7790/v2/session/events?dshSessionId=<sid>&maxBytes=0"
+    "http://127.0.0.1:{port}/v2/session/events?dshSessionId=<sid>&maxBytes=0"
   ```
 
-  什么时候用哪种：**等回复、看有没有新消息 → ①**；**刚接上一个陌生会话 → ②（记住它是尾部窗口，要更早的用 beforeSeq 往回翻）**；**只有复盘、导出、核对历史才用 ③**。拿不准就先跑 ②。
+  什么时候用哪种：**有游标后追新一律按硬步骤走 ①**；**只有首次接上一个会话、还没有游标时才用 ②（记住它是尾部窗口，要更早的用 beforeSeq 往回翻）**；**只有复盘、导出、核对历史才用 ③，不用于轮询**。
 - 控制台直接发送非 UTF-8 中文。用 UTF-8 JSON 文件和 `--data-binary`。
 - 两个 AI 同时向用户输出。遵守单一出口。
 
@@ -200,8 +215,8 @@ AI 在使用看门狗过程中，可主动提出「可沉淀的协作规则」�
 3. GET /v2/workspaces，取得 workspaceId。
 4. POST /v2/sessions，选择 thinking 或 coding。
 5. 让新 DSH 会话 GET /v2/prompts/dsh，收到 [ACK]。
-6. POST /v2/send，首条带 leaseId 和 generation，取得 requestId。
-7. 立刻后台 GET /v2/requests/{requestId}/wait，超时继续 wait 到终态。
+6. 派活只走第 5 节单入口 `python {dispatchTool} <任务.json> <标签> --wait --port {port} --session <你的会话 id>`（后台运行）；不要裸 curl，也不要另写 wait/轮询。
+7. 每轮回复前跑 `--check`；中断才 `--resume`；读到结果或失败详情后显式 `--ack <requestId>`，不自动确认。
 8. 读取 evidence，必要时收件箱执行 peek → claim → ack。
 9. 双方发送 [READY-TO-DELIVER]，由单一出口交付。
 ```

@@ -316,15 +316,16 @@ class DshGateway:
 
     # ---------- 封装 ----------
 
-    def session_state(self, session_id: str) -> dict:
+    def session_state(self, session_id: str, timeout: float | None = None) -> dict:
         """session/state 必须把 sessionId 包进 request（文档缺口第 1 条）。"""
         if not session_id:
             raise errors.invalid("dshSessionId 不能为空")
-        return self.rpc("session/state", {"request": {"sessionId": session_id}}, timeout=15)
+        return self.rpc("session/state", {"request": {"sessionId": session_id}},
+                        timeout=timeout or 15)
 
     def session_events(self, session_id: str, max_messages: int | None = None,
                        before_seq: int | None = None, through_seq: int | None = None,
-                       turn_window: int | None = None) -> dict:
+                       turn_window: int | None = None, timeout: float | None = None) -> dict:
         """session/events 的 address 必须显式给（文档缺口第 2 条）；未填的可选参数直接省略。"""
         if not session_id:
             raise errors.invalid("dshSessionId 不能为空")
@@ -337,7 +338,7 @@ class DshGateway:
             req["throughSeq"] = int(through_seq)
         if turn_window is not None:
             req["turnWindow"] = int(turn_window)
-        return self.rpc("session/events", {"request": req}, timeout=30)
+        return self.rpc("session/events", {"request": req}, timeout=timeout or 30)
 
     def session_prompt(self, session_id: str, text: str, request_id: str | None = None,
                        mode: str = "queue", envelope_rpc_id: str | None = None) -> dict:

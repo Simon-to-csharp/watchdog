@@ -29,6 +29,12 @@ STAGE1_BYTES = 6 * 1024 * 1024        # 6 MiB = 6,291,456 bytes
 STAGE2_EVENTS = 5000
 STAGE2_BYTES = 10 * 1024 * 1024       # 10 MiB = 10,485,760 bytes
 
+# 2.1.22 #5：单条指令长度软提示（按 text 的 UTF-8 字节计，不阻断发送）。
+TEXT_HINT_BYTES = 4096
+HINT_LONG_TEXT = "指令较长，建议拆成任务 + 交接摘要"
+# 2.1.22 #4/#15：用量到阶段 2 时的建议（不自动开会话、不阻断发送）。
+HINT_STAGE2 = "会话用量已达提醒阶段 2，建议新开会话；切换前给不超过 300 字的交接摘要"
+
 # 提醒文案唯一实现在 ui_app.py::_usage_toast 与随包提示词（审查-2.1.16手写改动.md 低6：
 # 原本三处文案并存，本版删掉这里的死代码副本，改文案只改 ui_app 一处）。
 
@@ -170,3 +176,18 @@ def public(row: dict | None) -> dict:
         "measurementVersion": int(row.get("measurement_version") or 1),
         "warningStage": int(row.get("warning_stage") or 0),
     }
+
+
+def send_snapshot(store, instance_id: str | None, dsh_session_id: str | None) -> dict:
+    """2.1.22 #4：给 /v2/send 响应用的只读缓存快照，不触发任何上游翻页。
+
+    无样本时返回全 0 + coverage=unavailable（并补上实际会话标识）；有样本时原样沿用
+    usage.public 的字段与覆盖度（partial 不被抹平成 complete）。
+    """
+    row = None
+    if instance_id and dsh_session_id:
+        row = store.usage_get(instance_id, dsh_session_id)
+    obj = public(row)
+    if row is None:
+        obj = dict(obj, instanceId=instance_id, dshSessionId=dsh_session_id)
+    return obj

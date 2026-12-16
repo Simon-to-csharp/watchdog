@@ -193,13 +193,55 @@ SCHEMAS = {
 
     "SendData": _obj({"request": _ref("RequestItem"), "replayed": _s("boolean"),
                       "lease": {"oneOf": [_ref("LeaseData"), {"type": "null"}]},
-                      "outcome": _s("string", enum=["pending", "completed", "failed"])},
-                     ["request", "replayed"]),
+                      "outcome": _s("string", enum=["pending", "completed", "failed"]),
+                      # 2.1.22 #4/#5/#15：只读用量快照 + 软提示（不阻断发送）
+                      "sessionUsage": _ref("SessionUsage"),
+                      "hints": _arr(_s("string"))},
+                     ["request", "replayed", "sessionUsage"]),
 
     "RequestData": _obj({"request": _ref("RequestItem"),
                          "evidence": {"oneOf": [_s("object"), {"type": "null"}]},
                          "coverage": _s("string", enum=["complete", "partial", "unavailable"])},
                         ["request"]),
+
+    # 2.1.22 恢复链：未确认终态通知与 ACK
+    "PendingNotificationItem": _obj({
+        "requestId": _s("string"), "clientMessageId": _s("string"),
+        "instanceId": _s("string"), "dshSessionId": _s("string"),
+        "workspaceId": _nullable_str(), "dshPromptRequestId": _nullable_str(),
+        "sendState": _s("string", enum=["pending", "dispatching", "accepted",
+                                        "failed", "unknown"]),
+        "outcome": _s("string", enum=["completed", "failed"]),
+        "createdAt": _s("integer"), "updatedAt": _s("integer"),
+        "acceptedAt": _nullable_int(), "failedAt": _nullable_int(),
+        "failureCode": _nullable_str(), "upstreamError": _nullable_str(),
+        "resultLocator": _obj({
+            "requestId": _s("string"), "instanceId": _s("string"),
+            "dshSessionId": _s("string"), "dshPromptRequestId": _nullable_str(),
+        }, ["requestId", "instanceId", "dshSessionId"]),
+    }, ["requestId", "clientMessageId", "instanceId", "dshSessionId",
+        "sendState", "outcome", "createdAt", "updatedAt", "resultLocator"]),
+
+    "PendingNotificationsData": _obj({
+        "observedAt": _s("integer"),
+        "items": _arr(_ref("PendingNotificationItem")),
+        "inflightCount": _s("integer"),
+        "unackedCount": _s("integer"),
+        "observedCount": _s("integer"),
+        "observationCoverage": _s("string", enum=["complete", "partial",
+                                                  "unavailable", "skipped"]),
+        "observationErrors": _arr(_obj({"requestId": _s("string"), "code": _s("string")},
+                                       ["requestId", "code"])),
+        "hasMore": _s("boolean"),
+        "nextCursor": _nullable_str(),
+        "allClear": _s("boolean"),
+    }, ["observedAt", "items", "inflightCount", "unackedCount", "observedCount",
+        "observationCoverage", "observationErrors", "hasMore", "nextCursor", "allClear"]),
+
+    "NotificationAckData": _obj({
+        "requestId": _s("string"), "outcome": _s("string", enum=["completed", "failed"]),
+        "ackedAt": _s("integer"), "alreadyAcked": _s("boolean"),
+    }, ["requestId", "outcome", "ackedAt", "alreadyAcked"]),
 
     "RequestListData": _obj({"items": _arr(_ref("RequestItem")),
                              "nextCursor": _nullable_str(),
