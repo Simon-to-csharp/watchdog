@@ -275,10 +275,14 @@ def main() -> int:
         out("\n## P. 预检")
         st_, s = call("GET", "/status", wb=None)
         sd = (s or {}).get("data") or {}
-        check("P-1 版本 2.1.23、schema=7",
-              st_ == 200 and sd.get("version") == "2.1.23"
+        # 2.1.24：版本断言不再写死（旧断言写死 2.1.23，每升一版都会假红）。
+        # 判据改为「/status 报的版本 == 源码 version.py 的版本」，schema 仍必须恰好是 7。
+        from src.version import VERSION as _SRC_VERSION
+        check("P-1 版本与源码一致（%s）、schema=7" % _SRC_VERSION,
+              st_ == 200 and sd.get("version") == _SRC_VERSION
               and ((sd.get("db") or {}).get("schema") == 7),
-              "version=%s schema=%s" % (sd.get("version"), (sd.get("db") or {}).get("schema")))
+              "version=%s expect=%s schema=%s"
+              % (sd.get("version"), _SRC_VERSION, (sd.get("db") or {}).get("schema")))
         st_, oa = call("GET", "/openapi.json", wb=None)
         send_props = (((oa or {}).get("components") or {}).get("schemas") or {}).get(
             "SendData", {}).get("properties") or {}

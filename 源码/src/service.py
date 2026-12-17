@@ -1082,6 +1082,61 @@ def _onboarding(store, instance_id: str, dsh_session_id, role) -> dict:
             "role": role}
 
 
+# 2.1.24 §2.4：自动改名的超时上限（秒）。手工改名仍走 session_rename 的默认 20 秒。
+AUTO_TITLE_TIMEOUT_SEC = 2.0
+
+
+def _try_auto_title(store, gw, sid: str, title: str, role, instance_id: str,
+                    operation_id: str) -> dict:
+    """尽力把冻结标题写进 DSH 会话。**任何失败都不影响建会话结果**。
+
+    只在改名这一小范围捕获普通异常、超时、回执不符：
+      - 成功（回执 title 与期望一致）→ 记 state=renamed；
+      - 回执不符 → state=unknown（可能已生效，但无法确认；不重复提交）；
+      - 超时 → state=timeout（可能已生效，同样不重试）；
+      - 其它异常 → state=failed。
+    一律只记 `session.auto_title` 日志：operationId / instanceId / sid / role /
+    期望标题 / 耗时 / 错误码或类型 / 结果。日志脱敏（不含凭据、不含正文），
+    且日志本身失败也不推翻建会话成功。
+
+    超时可能已生效，所以这里**绝不重试**、也绝不后台补写。
+    """
+    t0 = time.monotonic()
+    try:
+        out = gw.session_rename(sid, title, timeout=AUTO_TITLE_TIMEOUT_SEC)
+    except errors.AppError as exc:
+        ms = int((time.monotonic() - t0) * 1000)
+        state = "timeout" if (exc.code or "").lower().endswith("timeout") else "failed"
+        _log_auto_title(state, operation_id, instance_id, sid, role, title, ms,
+                        error="%s:%s" % (exc.http, exc.code))
+        return {"state": state, "title": title, "ms": ms, "error": exc.code}
+    except Exception as exc:  # noqa: BLE001 改名失败不许推翻建会话
+        ms = int((time.monotonic() - t0) * 1000)
+        state = "timeout" if isinstance(exc, TimeoutError) else "failed"
+        _log_auto_title(state, operation_id, instance_id, sid, role, title, ms,
+                        error=type(exc).__name__)
+        return {"state": state, "title": title, "ms": ms, "error": type(exc).__name__}
+    ms = int((time.monotonic() - t0) * 1000)
+    got = (out or {}).get("title")
+    if got != title:
+        _log_auto_title("unknown", operation_id, instance_id, sid, role, title, ms,
+                        error="receipt_mismatch")
+        return {"state": "unknown", "title": title, "ms": ms, "error": "receipt_mismatch"}
+    _log_auto_title("renamed", operation_id, instance_id, sid, role, title, ms)
+    return {"state": "renamed", "title": title, "ms": ms, "error": ""}
+
+
+def _log_auto_title(state: str, operation_id: str, instance_id: str, sid: str,
+                    role, title: str, ms: int, error: str = "") -> None:
+    """自动改名的唯一日志出口。字段固定、脱敏；日志故障不向上抛。"""
+    try:
+        logx.log("session.auto_title", "自动改会话标题",
+                 result=state, operationId=operation_id, instanceId=instance_id,
+                 sid=sid, role=role, expectedTitle=title, ms=ms, error=error)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def create_session_selected(store, body: dict, wb_session_id: str) -> tuple:
     """POST /v2/sessions：冻结角色 → 预留 sessionId → create → selectModel → 首发保护。"""
     if not isinstance(body, dict):
@@ -1149,14 +1204,19 @@ def create_session_selected(store, body: dict, wb_session_id: str) -> tuple:
 
     target = frozen.get("selection")
     config_revision = frozen.get("revision")
+    # 2.1.24 §2/§4：本次冻结的显示标题。重放走上面的分支，不重算；
+    # 只传 selection 的「仅本次」调用不命名（frozen 里没有这个键）。
+    display_title = (frozen.get("displayTitle") or "").strip()
     if not target:
         store.intent_update(intent["intent_id"], "failed", upstream_error="角色没有配置")
         raise errors.conflict(errors.ROLE_UNCONFIGURED, "角色没有配置供应商与模型",
                               role=role, nextAction="configure_role")
 
     # 目录实时校验：provider 读不到≠模型被删（走 503，不判 400、不建会话）
+    # 2.1.24 §2：内部字段 `_displayTitle` 在这里就被剥掉——绝不进模型校验、
+    # 绝不进上游 select 参数、也绝不进公开 selected。
     proj = models.fetch(gw)
-    selection_norm = models.validate(proj, target)
+    selection_norm = models.validate(proj, st.strip_display_title(target))
 
     default_before = models.resolve_default(proj)
     reserved = "session-%s" % uuid.uuid4()
@@ -1207,10 +1267,22 @@ def create_session_selected(store, body: dict, wb_session_id: str) -> tuple:
     default_after_restored = restore.pop("_defaultAfter", default_after)
     default_restored = restore.get("state") == "restored"
 
+    # 2.1.24 §2.3：选型成功、默认已恢复、prep 仍为 preparing 时，对**目标 sid** 调一次
+    # session/rename，把冻结串写成 DSH 会话标题。纯尽力：失败/超时/回执不符只记日志，
+    # 绝不阻断建会话，也绝不谎报上游已改。不探测 create 的 title 能力、不二次 create、
+    # 不绕经对外 PATCH；手工改名接口保持原样。
+    auto_title = {"state": "skipped", "title": display_title, "ms": 0, "error": ""}
+    if display_title:
+        auto_title = _try_auto_title(store, gw, sid, display_title, role,
+                                     instance_id, operation_id)
+
     table = workspace_table()
     path = (table.get(workspace_id) or {}).get("path")
+    # 2.1.24 §4：short_name 用第 2 节的冻结串（改名失败也用它）。
+    # 无角色（只传 selection）沿用旧 fallback（leases.create_or_renew 内部取 sid 尾码）。
     lease = leases.create_or_renew(store, wb_session_id, instance_id, sid, workspace_id,
-                                   workspace_path=path, short_name=role)
+                                   workspace_path=path,
+                                   short_name=(display_title or None))
     store.prep_set_state(instance_id, sid, "awaiting_first_send",
                          lease_id=lease["lease_id"], generation=lease["generation"])
     store.intent_update(intent["intent_id"], "selected")
@@ -1234,6 +1306,7 @@ def create_session_selected(store, body: dict, wb_session_id: str) -> tuple:
               "onboarding": _onboarding(store, instance_id, sid, role)}
     store.intent_set_result(intent["intent_id"], result)
     logx.log("session.create_selected", "已建会话并按角色选型", sid=sid, role=role,
-             operationId=operation_id, defaultChanged=changed, observation=observation)
+             operationId=operation_id, defaultChanged=changed, observation=observation,
+             displayTitle=display_title or "-", autoTitle=auto_title.get("state"))
     return 201, result
 

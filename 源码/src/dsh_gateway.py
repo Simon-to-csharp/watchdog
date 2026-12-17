@@ -411,18 +411,25 @@ class DshGateway:
                 "upstream": value if isinstance(value, dict) else {},
                 "rpcId": (self.last_call or {}).get("rpcId")}
 
-    def session_rename(self, session_id: str, title: str) -> dict:
+    def session_rename(self, session_id: str, title: str,
+                       timeout: float | None = None) -> dict:
         """session/rename：改会话标题。args {"request":{"sessionId":SID,"title":T}}。
 
         上游回 {title,seq}；标题非法时上游 code=session/title-invalid → 400（规格 Q11）。
+
+        2.1.24 §2.4：`timeout` 可调。**手工改名不传 → 默认 20 秒不变**；
+        自动改名（建会话后尽力改）由调用方传很小上限（2 秒），它自己负责
+        「超时不重试、只记日志」，这里只如实把超时抛上去。
         """
         if not session_id:
             raise errors.invalid("dshSessionId 不能为空")
         if not isinstance(title, str) or not title.strip():
             raise errors.invalid("title 不能为空")
+        wait = 20 if timeout is None else max(0.2, float(timeout))
         try:
             value = self.rpc("session/rename",
-                             {"request": {"sessionId": session_id, "title": title}}, timeout=20)
+                             {"request": {"sessionId": session_id, "title": title}},
+                             timeout=wait)
         except errors.AppError as e:
             raise _map_control_error(e)
         value = value if isinstance(value, dict) else {}

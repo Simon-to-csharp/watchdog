@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import shutil
 import sqlite3
+import threading
 import time
 import uuid
 
@@ -188,11 +189,177 @@ def h_admin_backup(ctx, params, query, body):
 
 # ---------------------------------------------------------------- 2.1.0 更新检查
 
+# 2.1.24 §1.3：下载/安装可选的清单一致性约束头。
+# 格式固定为「版本:小写摘要:十进制长度」，例如 2.1.24:abcd…:12345678。
+# 它只是**一致性约束**：服务器仍以自己重查到的有效清单为准，这个头不构成信任来源。
+UPDATE_EXPECTED_HEADER = "X-Update-Expected"
+
+
+def _expected_header(ctx) -> str:
+    raw = ctx.get("update_expected")
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+def _parse_expected(raw: str) -> tuple:
+    """解析 X-Update-Expected。格式错 → 400（提示重新检查），不启动下载/安装。"""
+    parts = raw.split(":")
+    if len(parts) != 3:
+        raise errors.AppError(400, errors.INVALID_REQUEST,
+                              "X-Update-Expected 格式应为 版本:摘要:长度，请重新检查更新",
+                              {"header": UPDATE_EXPECTED_HEADER,
+                               "nextAction": "recheck"})
+    version, sha, size_text = (p.strip() for p in parts)
+    if not version or not sha or not size_text:
+        raise errors.AppError(400, errors.INVALID_REQUEST,
+                              "X-Update-Expected 字段不能为空，请重新检查更新",
+                              {"header": UPDATE_EXPECTED_HEADER, "nextAction": "recheck"})
+    if not (len(sha) == 64 and all(c in "0123456789abcdef" for c in sha)):
+        raise errors.AppError(400, errors.INVALID_REQUEST,
+                              "X-Update-Expected 的摘要必须是 64 位小写十六进制",
+                              {"header": UPDATE_EXPECTED_HEADER, "nextAction": "recheck"})
+    try:
+        size = int(size_text)
+    except (TypeError, ValueError):
+        raise errors.AppError(400, errors.INVALID_REQUEST,
+                              "X-Update-Expected 的长度必须是十进制整数",
+                              {"header": UPDATE_EXPECTED_HEADER, "nextAction": "recheck"})
+    if size <= 0:
+        raise errors.AppError(400, errors.INVALID_REQUEST,
+                              "X-Update-Expected 的长度必须为正",
+                              {"header": UPDATE_EXPECTED_HEADER, "nextAction": "recheck"})
+    return version, sha, size
+
+
+def _enforce_expected(ctx, data: dict, parsed: tuple | None = None) -> None:
+    """逐项比较头与服务器重查结果。漂移/格式错都按 400，提示重新检查。
+
+    `parsed` 可由调用方先解析好传进来（见 `_precheck_expected`），避免重复解析。
+    """
+    raw = _expected_header(ctx)
+    if not raw:
+        # 老调用没有这个头：保留原用法，始终以服务器当前有效清单为准
+        return
+    version, sha, size = parsed if parsed is not None else _parse_expected(raw)
+    want = (version, sha.lower(), size)
+    got = (str(data.get("latestVersion") or ""),
+           str(data.get("sha256") or "").lower(),
+           int(data.get("size") or 0))
+    if want != got:
+        raise errors.AppError(400, errors.INVALID_REQUEST,
+                              "清单已变化，请重新检查更新后再操作",
+                              {"header": UPDATE_EXPECTED_HEADER,
+                               "expected": {"version": want[0], "sha256": want[1][:16] + "…",
+                                            "size": want[2]},
+                               "current": {"version": got[0], "sha256": got[1][:16] + "…",
+                                           "size": got[2]},
+                               "nextAction": "recheck"})
+
+
+def _precheck_expected(ctx) -> tuple | None:
+    """动网络之前先把头解析掉（纯本地、零网络）。
+
+    为什么先解析：格式错的头无论清单内容如何都该判 400。放在 `uc.check()` 之后，
+    用户会先等一轮 25 秒网络预算才拿到一个本该立刻返回的错误——白花时间还占维护门。
+    返回 None 表示没有头（老调用）。
+    """
+    raw = _expected_header(ctx)
+    if not raw:
+        return None
+    return _parse_expected(raw)
+
+
+class _MaintenanceGate:
+    """进程级**非阻塞**维护门（2.1.24 §1.3）。
+
+    为什么需要：只有 UI 锁挡不住并发 API——两个客户端（界面 + 脚本/另一窗口）可以同时
+    发起「下载」「安装」「真实清理」。这三件事都会动 <数据目录>/updates，互相踩踏会
+    出现"安装拿到了被清理删掉的路径"或"下载把安装中的包改名"。
+
+    语义：
+      - 非阻塞：拿不到立刻 409 MAINTENANCE_BUSY，不排队、不等待（等待会把界面卡死）；
+      - 租约式：`hold()` 返回的令牌带释放职责，异常路径由上下文管理器保证释放；
+      - 安装交接成功后**持续保护**到进程退出或明确失败，避免脚本刚启动包就被清掉。
+    """
+
+    BUSY_CODE = "MAINTENANCE_BUSY"
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._owner = ""
+        self._since = 0
+        self._pinned = False
+
+    def busy(self) -> dict:
+        """只读探询：谁占着、占了多久。不改变状态。"""
+        with self._lock:
+            if not self._owner:
+                return {}
+            return {"action": self._owner, "since": self._since,
+                    "heldMs": max(0, int(time.time() * 1000) - int(self._since or 0)),
+                    "pinned": self._pinned}
+
+    def _release_pin_if_install_settled(self) -> None:
+        """pin 的解除条件（§1.3）：安装**确认失败**或已结束时释放。
+
+        为什么需要：安装交接成功后要保护 updates 目录，否则脚本刚启动包就被清掉；
+        但如果脚本起不来/退出码非 0/超时，这个保护必须让出去——否则一次失败的安装
+        会让「清理」永久 409，只能重启进程才能恢复。
+        判据只看 update_install 的终态（failed / done），unknown 与 installing 继续保护。
+        """
+        if not self._pinned:
+            return
+        try:
+            from . import update_install as ui
+            state = (ui.status() or {}).get("state") or ""
+        except Exception:  # noqa: BLE001 读不到状态就继续保护（保守）
+            return
+        if state in ("failed", "done"):
+            self.unpin(self._owner)
+
+    def acquire(self, action: str) -> str:
+        now = int(time.time() * 1000)
+        self._release_pin_if_install_settled()
+        with self._lock:
+            if self._owner:
+                raise errors.AppError(409, self.BUSY_CODE,
+                                      "另一个维护动作正在进行（%s），请稍后再试" % self._owner,
+                                      {"busyWith": self._owner, "action": action,
+                                       "since": self._since, "nextAction": "retry_later"})
+            self._owner = action
+            self._since = now
+            return action
+
+    def release(self, action: str) -> None:
+        with self._lock:
+            if self._owner == action and not self._pinned:
+                self._owner = ""
+                self._since = 0
+
+    def pin(self, action: str) -> None:
+        """安装交接成功：持续保护到进程退出或确认失败（不再自动释放）。"""
+        with self._lock:
+            self._owner = action
+            self._pinned = True
+            if not self._since:
+                self._since = int(time.time() * 1000)
+
+    def unpin(self, action: str) -> None:
+        with self._lock:
+            if self._owner == action:
+                self._pinned = False
+                self._owner = ""
+                self._since = 0
+
+
+GATE = _MaintenanceGate()
+
+
 def h_update_check(ctx, params, query, body):
     """GET /v2/update/check：只读检查有无新版（方案 §4）。
 
     不接收任何参数（路由层没声明 q/body，多传即 400），不下载 zip，
     不写缓存，不触发安装。网络/证书失败 503，清单不可信 502——都不是"已是最新"。
+    2.1.24：查单也允许走代理（统一出站候选），预算 25 秒。
     """
     from . import update_check as uc
     return 200, uc.check(ctx.get("version") or "")
@@ -202,20 +369,28 @@ def h_update_download(ctx, params, query, body):
     """POST /v2/update/download：把清单指向的包下载到本地缓存并校验（方案 §4）。
 
     只接受空对象；不收 URL——地址只能来自清单，避免被当成任意下载器。
+    2.1.24：可选 X-Update-Expected 头做清单一致性约束；与真实清理互斥（409 忙）。
     """
     from . import update_check as uc, update_dl as dl
 
     if isinstance(body, dict) and body:
         raise errors.AppError(400, errors.UNKNOWN_PARAMETER,
                               "下载接口不接受任何请求字段", {"allowed": []})
-    data = uc.check(ctx.get("version") or "")
-    if not data.get("hasUpdate"):
-        raise errors.AppError(400, errors.INVALID_REQUEST, "当前已是最新版，无需下载")
-    if not data.get("eligible"):
-        raise errors.AppError(400, errors.INVALID_REQUEST,
-                              "当前版本低于最低直升版本，请先分段升级",
-                              {"minVersion": data.get("minVersion")})
-    out = dl.download(data["latestVersion"], data["url"], data["sha256"], data["size"])
+    # 先本地解析头（零网络）：格式错立刻 400，不白等一轮查单
+    parsed = _precheck_expected(ctx)
+    GATE.acquire("download")
+    try:
+        data = uc.check(ctx.get("version") or "")
+        _enforce_expected(ctx, data, parsed)
+        if not data.get("hasUpdate"):
+            raise errors.AppError(400, errors.INVALID_REQUEST, "当前已是最新版，无需下载")
+        if not data.get("eligible"):
+            raise errors.AppError(400, errors.INVALID_REQUEST,
+                                  "当前版本低于最低直升版本，请先分段升级",
+                                  {"minVersion": data.get("minVersion")})
+        out = dl.download(data["latestVersion"], data["url"], data["sha256"], data["size"])
+    finally:
+        GATE.release("download")
     return 200, {"version": data["latestVersion"], "path": out["path"],
                  "bytes": out["bytes"], "sha256": out["sha256"],
                  "verified": bool(out.get("verified")), "reused": bool(out.get("reused"))}
@@ -226,25 +401,37 @@ def h_update_install(ctx, params, query, body):
 
     安全边界（方案 §4）：不执行下载包内的 ps1/bat；只认摘要匹配的安装目录内脚本；
     参数用 argv 列表；脚本独立进程存活。**这个路由绑定本机回环，界面以外不暴露安装按钮。**
+
+    2.1.24 §1.3：改用 `update_dl.verify_cached` **只验本地文件，不再重下**。
+    旧实现调用 download() 会在缓存丢失/被替换时静默重新下载——用户点了"安装"却跑了
+    一遍网络下载，既慢又让失败现场难以判断。包消失、变更、脚本信任摘要不符都停。
     """
     from . import update_check as uc, update_dl as dl, update_install as ui
 
     if isinstance(body, dict) and body:
         raise errors.AppError(400, errors.UNKNOWN_PARAMETER,
                               "安装接口不接受任何请求字段", {"allowed": []})
-    data = uc.check(ctx.get("version") or "")
-    if not data.get("hasUpdate") or not data.get("eligible"):
-        raise errors.AppError(400, errors.INVALID_REQUEST, "当前没有可安装的新版")
-    version = data["latestVersion"]
-    path = dl.target_path(version)
-    if not os.path.isfile(path):
-        raise errors.AppError(400, errors.INVALID_REQUEST,
-                              "本地没有已下载并校验的包，请先下载", {"version": version})
-    # 再次核验同一文件（防止下载后被替换）
-    out = dl.download(version, data["url"], data["sha256"], data["size"])
-    if not out.get("verified"):
-        raise errors.AppError(502, errors.UPDATE_MANIFEST_INVALID, "本地包校验未通过")
-    return 200, ui.install(path, version)
+    parsed = _precheck_expected(ctx)
+    GATE.acquire("install")
+    keep = False
+    try:
+        data = uc.check(ctx.get("version") or "")
+        _enforce_expected(ctx, data, parsed)
+        if not data.get("hasUpdate") or not data.get("eligible"):
+            raise errors.AppError(400, errors.INVALID_REQUEST, "当前没有可安装的新版")
+        version = data["latestVersion"]
+        # 只验本地：不存在 → 400「请先下载」；不符 → 502「重新检查或下载」
+        out = dl.verify_cached(version, data.get("sha256"), data.get("size"))
+        if not out.get("verified"):
+            raise errors.AppError(502, errors.UPDATE_MANIFEST_INVALID, "本地包校验未通过")
+        result = ui.install(out["path"], version)
+        # 安装交接成功：持续保护数据目录下的 updates，避免脚本刚启动包就被清理删掉
+        GATE.pin("install")
+        keep = True
+        return 200, result
+    finally:
+        if not keep:
+            GATE.release("install")
 
 
 def h_update_status(ctx, params, query, body):
@@ -260,9 +447,21 @@ def h_maintenance_cleanup(ctx, params, query, body):
 
     安全边界写在 maintenance.py 里：数据库、auth.json、owner.key、runtime.json 一律不碰；
     当天正在写的日志不删；失败逐项进 skipped，不整体失败。
+
+    2.1.24 §1.3：**真实清理**（dryRun=false）与下载/安装互斥，走同一个进程级维护门；
+    冲突按 409 忙返回。dryRun 只统计不删，不占门（否则统计期间点不了下载，体验倒挂）。
     """
     from . import maintenance
-    return 200, maintenance.cleanup(body)
+    body = body if isinstance(body, dict) else {}
+    dry_run = body.get("dryRun", False)
+    if dry_run is True:
+        return 200, maintenance.cleanup(body)
+    GATE.acquire("cleanup")
+    try:
+        out = maintenance.cleanup(body)
+    finally:
+        GATE.release("cleanup")
+    return 200, out
 
 
 # ---------------------------------------------------------------- 2.8 长轮询

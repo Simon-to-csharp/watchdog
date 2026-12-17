@@ -270,7 +270,10 @@ ROUTE_SPECS = [
                ["logRetentionDays", "integer", "日志保留天数 1–365，缺省 7"],
                ["dryRun", "boolean", "true 时只统计不删"]],
          resp=["scopes", "bytesFreedTotal", "dryRun", "logRetentionDays",
-               "legacyBackupDir", "legacyNote"]),
+               "legacyBackupDir", "legacyNote"],
+         # 2.1.24 §1.3：真实清理与下载/安装共用进程级维护门，冲突返回 409。
+         errors=[(409, "MAINTENANCE_BUSY", "另一个维护动作正在进行（下载/安装/清理）",
+                  {"busyWith": "install", "action": "cleanup", "nextAction": "retry_later"})]),
 
     # ---------------- 2.1.0 新增 ----------------
     # 只读检查：不收参数（多传即 400），不下载、不安装。安装入口只在原生 UI，无远程路由。
@@ -280,14 +283,25 @@ ROUTE_SPECS = [
                "sha256", "size", "notes", "minVersion", "checkedAt"]),
     # 下载与安装：都只接受空对象，不收 URL/路径（地址只能来自清单）。
     # 安装入口仅由原生界面调用；没有"远程触发安装"的参数面。
+    # 2.1.24 §1.3：两路都接受可选请求头 X-Update-Expected（版本:小写摘要:十进制长度），
+    # 对服务器重查到的清单做一致性约束；格式错或漂移 → 400，提示重新检查。
     dict(m="POST", t="/v2/update/download", h="h_update_download", auth="session",
          cap="updateDownload", data="UpdateDownloadData",
-         sum="下载清单指向的包到本地缓存并校验（不安装）",
-         resp=["version", "path", "bytes", "sha256", "verified", "reused"]),
+         sum="下载清单指向的包到本地缓存并校验（不安装；可选 X-Update-Expected 约束）",
+         headers=[["X-Update-Expected", "string",
+                   "已查清单的三项串：版本:小写sha256:十进制字节数；"
+                   "只在两路更新动作上生效，仅作一致性约束，不是信任来源", False]],
+         resp=["version", "path", "bytes", "sha256", "verified", "reused"],
+         errors=[(409, "MAINTENANCE_BUSY", "另一个维护动作正在进行（下载/安装/清理）",
+                  {"busyWith": "cleanup", "action": "download", "nextAction": "retry_later"})]),
     dict(m="POST", t="/v2/update/install", h="h_update_install", auth="session",
          cap="updateInstall", data="UpdateInstallData",
-         sum="把已校验的包交给本机已登记的升级脚本（不执行包内脚本）",
-         resp=["state", "version", "path", "startedAt", "finishedAt", "rc", "message"]),
+         sum="把已校验的包交给本机已登记的升级脚本（不执行包内脚本；本地只验不重下）",
+         headers=[["X-Update-Expected", "string",
+                   "同下载：版本:小写sha256:十进制字节数", False]],
+         resp=["state", "version", "path", "startedAt", "finishedAt", "rc", "message"],
+         errors=[(409, "MAINTENANCE_BUSY", "另一个维护动作正在进行（下载/安装/清理）",
+                  {"busyWith": "cleanup", "action": "install", "nextAction": "retry_later"})]),
     dict(m="GET", t="/v2/update/status", h="h_update_status", auth="session",
          cap="updateStatus", data="UpdateInstallData", sum="查询安装进度（只读）",
          resp=["state", "version", "path", "startedAt", "finishedAt", "rc", "message"]),
@@ -368,6 +382,15 @@ def query_names(spec: dict) -> set:
 
 def body_names(spec: dict) -> set:
     return {str(item[0]) for item in (spec.get("body") or [])}
+
+
+def header_names(spec: dict) -> set:
+    """可选请求头声明（2.1.24 §1.3）。
+
+    只做**文档与白名单**用途：headers 里出现过的名字才可能被 handler 读取，
+    服务端不会因为客户端发了未声明的头就拒绝（HTTP 头天然宽松，拒绝会误伤代理/网关）。
+    """
+    return {str(item[0]).lower() for item in (spec.get("headers") or [])}
 
 
 def by_capability(cap: str):

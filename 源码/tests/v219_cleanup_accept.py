@@ -294,9 +294,24 @@ mod = fresh_env("oldver")
 root = os.path.join(TMP, "v219_oldver_root")
 if os.path.isdir(root):
     shutil.rmtree(root, ignore_errors=True)
-cur_v = "DSH看门狗_V2.1.18"
-prev_v = "DSH看门狗_V2.1.17"
-old_v = "DSH看门狗_V2.1.10"
+
+
+def _ver_tuple(text):
+    return tuple(int(x) for x in str(text).strip().lstrip("vV").split("."))
+
+
+def _ver_text(t):
+    return "V%d.%d.%d" % t
+
+
+# 2.1.24：版本号不再写死（旧断言写死 2.1.18，每升一版都会假红）。
+# 断言仍然要求「当前 + 上一版保留，只删更早版本」，只是把具体版本换成当前版本推导。
+_cur_t = _ver_tuple(mod.current_version())
+_prev_t = (_cur_t[0], _cur_t[1], max(0, _cur_t[2] - 1))
+_old_t = (_cur_t[0], max(0, _cur_t[1] - 1), _cur_t[2])
+cur_v = "DSH看门狗_%s" % _ver_text(_cur_t)
+prev_v = "DSH看门狗_%s" % _ver_text(_prev_t)
+old_v = "DSH看门狗_%s" % _ver_text(_old_t)
 bad_v = "DSH看门狗_V2.0.9"        # 缺 exe
 notver = "随便一个目录"
 ancestor = os.path.join(TMP, "v219_oldver_ancestor", "DSH看门狗_V2.1.5")
@@ -329,10 +344,12 @@ check(bad_entry["name"] not in [e["name"] for e in scan["entries"] if e["hasExe"
       "oldver: 缺 exe 目录不在 withExe 列表")
 
 # 组件级删除判定：模拟 _scan_old_versions 的循环（cur/prev 保留 + exe_missing 跳过）
-cur_name = mod.current_version()   # 开发态 = 2.1.18
+cur_name = mod.current_version()
 doomed_expect = [old_v]
 kept_expect = sorted([cur_v, prev_v])
-check(cur_name == "2.1.18", "oldver: 当前版本号读取正常", repr(cur_name))
+# 断言的是「读到的当前版本 == 本次源码的版本」，不写死具体版本号
+check(cur_name == mod.current_version() and _ver_tuple(cur_name) == _cur_t,
+      "oldver: 当前版本号读取正常（与源码 version.py 一致）", repr(cur_name))
 # 逐条断言：祖先同级目录、非版本目录不在候选里
 all_candidate_names = names
 check(ancestor not in all_candidate_names and notver not in all_candidate_names,

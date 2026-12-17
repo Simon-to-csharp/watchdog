@@ -21,6 +21,7 @@ from __future__ import annotations
 import os
 import re
 import socket
+import time
 import urllib.parse
 import urllib.request
 
@@ -124,14 +125,19 @@ def _read_system_proxy() -> str | None:
     return _normalize(text)
 
 
-def discover() -> dict:
-    """返回 {proxy, via, candidates}。
+def discover(deadline: float | None = None) -> dict:
+    """返回 {proxy, via, candidates, discoveredInMs?}。
 
     proxy 为 None 表示没有可用代理（调用方应转而走镜像）。
     via 标明来路，便于错误详情与日志排错。
+
+    2.1.24：可选 `deadline` 是**单调时钟**绝对时刻（time.monotonic() 基准）。
+    发现阶段（2.1.24 §1.2）预算 ≤3 秒；到点后不再做新的端口探测，已经收集到的
+    候选照常返回——绝不因为探测超时就把「本来可用的代理」判成没有。
+    旧调用方不传参数，行为与 2.1.23 完全一致。
     """
     candidates = []
-    # 1) 环境变量
+    # 1) 环境变量（纯字符串解析，不产生网络行为，不受 deadline 影响）
     for key in _ENV_KEYS:
         value = os.environ.get(key)
         if not value:
@@ -140,12 +146,14 @@ def discover() -> dict:
         if norm:
             candidates.append(("env", norm, key))
             break
-    # 2) 系统代理
+    # 2) 系统代理（读注册表，不产生网络行为）
     sys_proxy = _read_system_proxy()
     if sys_proxy:
         candidates.append(("system", sys_proxy, "registry"))
-    # 3) 本机常见端口
+    # 3) 本机常见端口（TCP 探测：受 deadline 约束）
     for port in LOCAL_PROXY_PORTS:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         if _probe_port("127.0.0.1", port):
             candidates.append(("local", "http://127.0.0.1:%d" % port, "probe"))
             break

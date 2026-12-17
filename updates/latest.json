@@ -1,8 +1,8 @@
 {
-  "version": "2.1.23",
-  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.23/DSH-Watchdog_V2.1.23.zip",
-  "sha256": "bf573eb4fb59259e36d0917671b1821954baa61197dcac04ea07e44d56f7b7a0",
-  "size": 32261397,
-  "notes": "新增 testing 第三角色（默认 magpie/workbuddy-ai/hy4flash-free，显式保存才落盘）；会话用量改按批增量观测（schema 7 + usage_observe_progress，固定上界/跨代隔离/裁剪与缺 seq 不冒充完整），GET /v2/sessions/usage?observe=1 新增 usageObservation 区分本次观测与上次快照；派活 OBS-1 本地结案与 OBS-2 退出码统一；配对修复 R；只读目录前置错误（投递前退 2）。",
+  "version": "2.1.24",
+  "url": "https://github.com/Simon-to-csharp/watchdog/releases/download/v2.1.24/DSH-Watchdog_V2.1.24.zip",
+  "sha256": "35f51e22271673447751b57c774053fa7a74e7ae6acd84cc6b2448218c64ca22",
+  "size": 32132416,
+  "notes": "更新检查与下载统一出站顺序（代理→直连→镜像，分阶段预算、有界执行）；更新/下载/安装/清理加维护互斥（409 MAINTENANCE_BUSY）与 X-Update-Expected 防清单漂移，安装改为本地只验缓存；新建角色会话标题=角色键+14 位本地时间（thinking/coding/testing+YYYYMMDDHHMMSS，改标题失败不阻断），握手显示角色标记+时间；两份提示词新增角色分工表（军师/编码/测试/协调方）。",
   "minVersion": "2.0.12"
 }

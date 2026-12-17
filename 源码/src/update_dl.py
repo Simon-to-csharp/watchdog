@@ -39,6 +39,8 @@ DOWNLOAD_HARD_CAP_SEC = 30 * 60.0
 _locks: dict = {}
 _locks_guard = threading.Lock()
 _progress: dict = {}
+# 等锁上限（2.1.24 §1.2）：等锁有界，超时明确失败，不把界面卡成永久忙态。
+LOCK_WAIT_SEC = uc.DOWNLOAD_TOTAL_BUDGET_SEC + 60.0
 
 
 def _lock_for(key: str) -> threading.Lock:
@@ -173,7 +175,9 @@ def _attempt(source: str, url: str, part: str, expect_size: int, key: str,
                     if time.monotonic() > next_deadline:
                         raise uc._unavailable("download_%s_timeout" % source,
                                               timeoutSec=idle_timeout, source=source)
-                    chunk = resp.read(64 * 1024)
+                    # 小块立即返回即算有进展（不要把"填满 64 KiB"当成有进展的判据）
+                    chunk = (resp.read1(64 * 1024) if hasattr(resp, "read1")
+                             else resp.read(64 * 1024))
                     if not chunk:
                         break
                     next_deadline = time.monotonic() + idle_timeout
@@ -218,6 +222,39 @@ def _verify(part: str, version: str, expect_sha: str, expect_size: int, source: 
     return got_sha
 
 
+def verify_cached(version: str, sha256: str, size: int) -> dict:
+    """**只验本地已下载的包**，绝不发起任何网络动作（2.1.24 §1.3）。
+
+    为什么需要：旧 `h_update_install` 为了"再核验一次"调用 `download()`。那函数在
+    文件被替换或缓存缺失时会**悄悄重新下载**——用户点了"安装"，实际又跑了一遍网络下载，
+    既慢又让"安装失败"的现场变得难以判断。2.1.24 起安装只认已确认的本地文件：
+
+    - 文件不存在 → 400 INVALID_REQUEST（提示先下载）；
+    - 大小/摘要/ZIP 结构不符 → 502 UPDATE_MANIFEST_INVALID（提示重新检查或重新下载）。
+
+    返回 {path, bytes, sha256, verified, reused}，字段与 download 成功回包保持同形。
+    """
+    expect_sha = (sha256 or "").strip().lower()
+    expect_size = int(size or 0)
+    path = target_path(version)
+    if not os.path.isfile(path):
+        raise errors.AppError(400, errors.INVALID_REQUEST,
+                              "本地没有已下载并校验的包，请先下载",
+                              {"version": version, "nextAction": "download_first"})
+    got_size = os.path.getsize(path)
+    if expect_size and got_size != expect_size:
+        raise uc._invalid("cached_size_mismatch", expected=expect_size, actual=got_size,
+                          nextAction="recheck_and_download")
+    digest = _file_digest(path)
+    if expect_sha and digest != expect_sha:
+        raise uc._invalid("cached_hash_mismatch",
+                          expected=expect_sha[:16] + "…", actual=digest[:16] + "…",
+                          nextAction="recheck_and_download")
+    _verify_zip_structure(path, version)
+    return {"path": path, "bytes": got_size, "sha256": digest,
+            "verified": True, "reused": True, "source": "cache"}
+
+
 def download(version: str, url: str, sha256: str, size: int,
              job_key: str | None = None, cancel: threading.Event | None = None) -> dict:
     """下载并校验，直连失败自动转镜像。返回 {path, bytes, sha256, verified, source}。
@@ -241,9 +278,18 @@ def download(version: str, url: str, sha256: str, size: int,
 
     lk = _lock_for(key)
     if not lk.acquire(blocking=False):
-        # 已在下载：等它结束（不让界面卡住）
-        lk.acquire()
+        # 已在下载：有界等待它结束（不让界面卡死，也不无限期挂住）
+        if not lk.acquire(timeout=LOCK_WAIT_SEC):
+            raise uc._unavailable("download_lock_timeout", waitSec=LOCK_WAIT_SEC)
         lk.release()
+        # 等锁期间对方可能已完成：复验缓存而不是盲目重下（持锁后复验）
+        if os.path.isfile(final):
+            got = _file_digest(final)
+            if got == expect_sha and os.path.getsize(final) == expect_size:
+                _set_progress(key, state="ready", bytes=expect_size, total=expect_size,
+                              source="cache")
+                return {"path": final, "bytes": expect_size, "sha256": got,
+                        "verified": True, "reused": True, "source": "cache"}
         return download(version, url, sha256, size, job_key=key, cancel=cancel)
 
     part = final + ".part"
@@ -255,23 +301,12 @@ def download(version: str, url: str, sha256: str, size: int,
     try:
         # 直连地址先过白名单
         uc.check_url(url, allow_asset=True)
-        # 来源清单：先"经代理"（若可用），再直连，最后按硬编码白名单依次镜像。
+        # 统一候选（2.1.24 §1.1）：与查单共用 `update_check.outbound_candidates`，
+        # 顺序 = 代理（有合规回环代理才加入）→ 显式直连 → ghfast.top → gh-proxy.com。
+        # 整轮只 discover 一次；直连/镜像禁用隐式环境代理（proxy=None 走空 ProxyHandler）。
         # 代理优先是因为本机 FastGithub 把 github.com 劫持到 127.0.0.1，而 Clash 走真实出口。
-        sources = []
-        proxy_info = up.discover()
-        if proxy_info.get("proxy"):
-            pvia = proxy_info["via"] or "local"
-            # via 是路径类别（env/system/local），source 是具体来源标识（proxy:<host:port>）
-            sources.append((pvia, "proxy:" + proxy_info["proxy"], url, proxy_info["proxy"]))
-        sources.append(("direct", "direct", url, None))
-        for host, murl in uc.mirror_candidates(url):
-            try:
-                uc.check_url(murl, allow_asset=True)
-            except errors.AppError:
-                # 拼出来的镜像地址不合规（理论上不会）就直接跳过，不带病重试
-                logx.log("update.download", "镜像地址不合规，跳过", host=host)
-                continue
-            sources.append(("mirror", host, murl, None))
+        sources = [(c["via"], c["source"], c["url"], c["proxy"])
+                   for c in uc.outbound_candidates(url)]
 
         last_net_error = None
         last_invalid = None
@@ -281,7 +316,7 @@ def download(version: str, url: str, sha256: str, size: int,
                 break
             if cancel is not None and cancel.is_set():
                 raise _cancelled()
-            # 只有镜像给 180 秒；代理与直连都是 20 秒快速失败（代理不该慢，
+            # 只有镜像给 60 秒；代理与直连都是 20 秒快速失败（代理不该慢，
             # 慢就换下一条路，用户等不起）
             is_mirror = (via == "mirror")
             timeout = min(
@@ -292,7 +327,7 @@ def download(version: str, url: str, sha256: str, size: int,
                           source=source, via=via, attempt=index + 1,
                           attempts=len(sources))
             # stage 里用短标识，不要把带冒号斜杠的代理地址塞进 stage
-            tag = ("proxy" if via in ("env", "system", "local") else via)
+            tag = via
             try:
                 got = _attempt(tag, source_url, part, expect_size, key, cancel,
                                timeout, proxy=proxy)

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "DSH 看门狗 2.0 API",
-    "version": "2.1.23",
+    "version": "2.1.24",
     "description": "仅回环访问（127.0.0.1）。免头接口：/status、/openapi.json、/v2/prompts/*。auth=session 的路由缺 X-Wb-Session-Id 返回 401 CLIENT_AUTH_REQUIRED；auth=owner 另需 X-Watchdog-Owner（数据目录 owner.key 的一行）。X-Wb-Session-Id 是调用方标识，不是身份认证。未知路径 404 ROUTE_NOT_FOUND；已知路径方法错 405 METHOD_NOT_ALLOWED；未知查询参数或请求字段 400 UNKNOWN_PARAMETER。"
   },
   "servers": [
@@ -5826,7 +5826,7 @@
                 },
                 "example": {
                   "ok": true,
-                  "version": "2.1.23"
+                  "version": "2.1.24"
                 }
               }
             }
@@ -7120,11 +7120,23 @@
             }
           },
           "409": {
-            "description": "CONFLICT / CLAIM_EXPIRED / IDEMPOTENCY_CONFLICT",
+            "description": "MAINTENANCE_BUSY：另一个维护动作正在进行（下载/安装/清理）",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorEnvelope"
+                },
+                "example": {
+                  "ok": false,
+                  "error": {
+                    "code": "MAINTENANCE_BUSY",
+                    "message": "另一个维护动作正在进行（下载/安装/清理）",
+                    "details": {
+                      "busyWith": "install",
+                      "action": "cleanup",
+                      "nextAction": "retry_later"
+                    }
+                  }
                 }
               }
             }
@@ -7376,7 +7388,7 @@
     "/v2/update/download": {
       "post": {
         "operationId": "h_update_download",
-        "summary": "下载清单指向的包到本地缓存并校验（不安装）",
+        "summary": "下载清单指向的包到本地缓存并校验（不安装；可选 X-Update-Expected 约束）",
         "tags": [
           "updateDownload"
         ],
@@ -7467,11 +7479,23 @@
             }
           },
           "409": {
-            "description": "CONFLICT / CLAIM_EXPIRED / IDEMPOTENCY_CONFLICT",
+            "description": "MAINTENANCE_BUSY：另一个维护动作正在进行（下载/安装/清理）",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorEnvelope"
+                },
+                "example": {
+                  "ok": false,
+                  "error": {
+                    "code": "MAINTENANCE_BUSY",
+                    "message": "另一个维护动作正在进行（下载/安装/清理）",
+                    "details": {
+                      "busyWith": "cleanup",
+                      "action": "download",
+                      "nextAction": "retry_later"
+                    }
+                  }
                 }
               }
             }
@@ -7527,6 +7551,17 @@
             }
           }
         },
+        "parameters": [
+          {
+            "name": "X-Update-Expected",
+            "in": "header",
+            "required": false,
+            "description": "已查清单的三项串：版本:小写sha256:十进制字节数；只在两路更新动作上生效，仅作一致性约束，不是信任来源",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "security": [
           {
             "WbSession": []
@@ -7537,7 +7572,7 @@
     "/v2/update/install": {
       "post": {
         "operationId": "h_update_install",
-        "summary": "把已校验的包交给本机已登记的升级脚本（不执行包内脚本）",
+        "summary": "把已校验的包交给本机已登记的升级脚本（不执行包内脚本；本地只验不重下）",
         "tags": [
           "updateInstall"
         ],
@@ -7628,11 +7663,23 @@
             }
           },
           "409": {
-            "description": "CONFLICT / CLAIM_EXPIRED / IDEMPOTENCY_CONFLICT",
+            "description": "MAINTENANCE_BUSY：另一个维护动作正在进行（下载/安装/清理）",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorEnvelope"
+                },
+                "example": {
+                  "ok": false,
+                  "error": {
+                    "code": "MAINTENANCE_BUSY",
+                    "message": "另一个维护动作正在进行（下载/安装/清理）",
+                    "details": {
+                      "busyWith": "cleanup",
+                      "action": "install",
+                      "nextAction": "retry_later"
+                    }
+                  }
                 }
               }
             }
@@ -7688,6 +7735,17 @@
             }
           }
         },
+        "parameters": [
+          {
+            "name": "X-Update-Expected",
+            "in": "header",
+            "required": false,
+            "description": "同下载：版本:小写sha256:十进制字节数",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "security": [
           {
             "WbSession": []

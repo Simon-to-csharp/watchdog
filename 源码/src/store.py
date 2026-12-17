@@ -491,6 +491,60 @@ def payload_hash(text: str) -> str:
     return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
 
 
+# ---------- 角色显示标题（2.1.24 §2） ----------
+# 标题 = 角色键 + YYYYMMDDHHMMSS（**本机本地**日历，14 位，无分隔符）。
+# 例：testing20261217132900。实际长度 thinking 22 / coding 20 / testing 21，按最长 22 布局
+# （远低于 128 码点上限）。它不是 ID：允许同秒同角色重名，不加序号，不用标题定位。
+DISPLAY_TITLE_KEY = "_displayTitle"
+DISPLAY_TITLE_ROLES = ("thinking", "coding", "testing")
+DISPLAY_TITLE_MAX_LEN = 22
+
+
+def display_title_for(role: str | None, ts_ms: int) -> str:
+    """按角色与创建时刻（毫秒）生成显示标题。角色非法/为空返回空串（= 不命名）。"""
+    if not isinstance(role, str) or role not in DISPLAY_TITLE_ROLES:
+        return ""
+    try:
+        stamp = time.strftime("%Y%m%d%H%M%S", time.localtime(int(ts_ms) / 1000.0))
+    except (TypeError, ValueError, OSError):
+        return ""
+    if len(stamp) != 14 or not stamp.isdigit():
+        return ""
+    return role + stamp
+
+
+def with_display_title(selection: dict | None, title: str) -> dict:
+    """把内部标题放进**持久化副本**。返回新字典，绝不改动传入的原对象。"""
+    out = dict(selection or {})
+    if title:
+        out[DISPLAY_TITLE_KEY] = title
+    return out
+
+
+def strip_display_title(selection) -> dict:
+    """剥掉内部字段，得到可公开/可传上游的纯选型（不改原对象）。
+
+    三条地方必须剥：公开 `selected` 字段、上游 selectModel 参数、模型目录校验入参。
+    """
+    if not isinstance(selection, dict):
+        return {}
+    return {k: v for k, v in selection.items() if k != DISPLAY_TITLE_KEY}
+
+
+def display_title_of(intent: dict | None) -> str:
+    """从意图行读回冻结标题。旧记录缺键/坏 JSON 一律返回空串（保持原样，不补写）。"""
+    if not intent:
+        return ""
+    try:
+        stored = json.loads(intent.get("selection_json") or "{}")
+    except (ValueError, TypeError):
+        return ""
+    if not isinstance(stored, dict):
+        return ""
+    value = stored.get(DISPLAY_TITLE_KEY)
+    return value.strip() if isinstance(value, str) and value.strip() else ""
+
+
 def connect(path: str | None = None) -> sqlite3.Connection:
     """打开一个连接（每线程一个，WAL）。数据库文件不可写时抛 STORE_UNAVAILABLE。"""
     db = path or paths.db_path()
@@ -901,9 +955,11 @@ class Store:
                       operation_id: str | None = None, role: str | None = None,
                       selection: dict | None = None, config_revision: int | None = None,
                       reserved_session_id: str | None = None,
-                      payload_hash: str | None = None) -> dict:
+                      payload_hash: str | None = None,
+                      display_title: str | None = None,
+                      created_at: int | None = None) -> dict:
         iid = new_id("intent")
-        ts = now_ms()
+        ts = created_at if created_at else now_ms()
         self.conn.execute(
             "INSERT INTO creation_intent(intent_id,wb_session_id,instance_id,workspace_id,"
             "state,created_session_id,upstream_error,created_at,updated_at,"
@@ -938,6 +994,19 @@ class Store:
         返回 (intent_row, created, frozen)；created=False 表示同 operationId 已有意图，
         由调用方比对 payload_hash（异载荷 409 IDEMPOTENCY_CONFLICT）。
         frozen = {"revision": int, "roles": {…}}，是这次决策用的角色快照。
+
+        2.1.24 §2：**仅在明确指定有效 role 的新建分支**冻结一个显示标题
+        `role + YYYYMMDDHHMMSS`（本机本地时间，14 位，例 testing20261217132900），
+        与 operation 同事务保存到 `creation_intent.selection_json` 的持久化副本里
+        （键 `_displayTitle`，不改 schema，仍 7）。返回的 frozen 单列 `displayTitle`。
+
+        四条约束：
+          1. 原 selection 字典、配置、payload_hash、模型校验、上游 select 参数与公开
+             `selected` 都不混入内部字段（`_displayTitle` 只在持久化副本里）；
+          2. 重放（created=False）**不重算**标题：直接沿用库里冻结的那串，
+             跨午夜/时区变化/重启/手工改名后回放都不会变；
+          3. 旧记录缺键保持原样（不补写、不回填）；
+          4. 允许同秒同角色重名，不加序号——标题不是 ID，不参与租约权限或模型决策。
         """
         with self.tx():
             row = self.conn.execute("SELECT revision, roles_json FROM config WHERE id=1").fetchone()
@@ -954,7 +1023,8 @@ class Store:
             roles = rolesx.effective(raw_roles)
             existing = self.intent_by_operation(wb_session_id, operation_id)
             if existing:
-                return existing, False, {"revision": revision, "roles": roles}
+                return existing, False, {"revision": revision, "roles": roles,
+                                         "displayTitle": display_title_of(existing)}
             # 角色 → 选型的解析发生在冻结事务内：之后任何 PATCH 都不影响这次建会话
             chosen = selection
             if role:
@@ -964,12 +1034,15 @@ class Store:
                                           "角色 %s 还没有配置供应商与模型" % role,
                                           role=role, roles=list(rolesx.ROLE_KEYS),
                                           nextAction="configure_role")
+            # 只在**新建 + 明确角色**分支生成标题；只传 selection 的不命名
+            title = display_title_for(role, now_ms()) if role else ""
+            stored = with_display_title(chosen, title) if title else chosen
             intent = self.intent_create(wb_session_id, instance_id, workspace_id,
                                         operation_id=operation_id, role=role,
-                                        selection=chosen, config_revision=revision,
+                                        selection=stored, config_revision=revision,
                                         payload_hash=payload_hash)
             return intent, True, {"revision": revision, "roles": roles,
-                                  "selection": chosen}
+                                  "selection": chosen, "displayTitle": title}
 
     def intent_get(self, intent_id: str) -> dict | None:
         row = self.conn.execute("SELECT * FROM creation_intent WHERE intent_id=?",

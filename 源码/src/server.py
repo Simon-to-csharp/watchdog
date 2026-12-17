@@ -164,6 +164,10 @@ class _Handler(BaseHTTPRequestHandler):
         value = (self.headers.get("X-Wb-Session-Id") or "").strip()
         return value or None
 
+    def _update_expected(self) -> str:
+        """2.1.24：只给更新下载/安装两路用的清单一致性头（原始串，解析在 handler）。"""
+        return (self.headers.get("X-Update-Expected") or "").strip()
+
     # ---------- 参数白名单（2.0.9：禁止静默忽略未知参数） ----------
 
     @staticmethod
@@ -232,6 +236,9 @@ class _Handler(BaseHTTPRequestHandler):
                    "request_id": request_id,
                    "wb_session_id": self._wb_session(),
                    "owner_header": (self.headers.get("X-Watchdog-Owner") or "").strip(),
+                   # 2.1.24：只在请求上下文里提取这个头，业务侧自行决定用不用；
+                   # 其余路由完全看不到它（不需要它，也不该被它影响）。
+                   "update_expected": self._update_expected(),
                    "port": self.server.port,
                    "db_path": self.server.db_path,
                    "version": self.server.version,

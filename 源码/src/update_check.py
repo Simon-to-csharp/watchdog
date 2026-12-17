@@ -20,11 +20,13 @@ import json
 import os
 import re
 import ssl
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-from . import errors, logx
+from . import errors, logx, update_proxy as up
 from .version import VERSION as CURRENT_VERSION
 
 # 固定清单地址（发布时把 OWNER 换成真实仓库属主）。客户端不接受任何外部覆盖。
@@ -39,7 +41,22 @@ MAX_ASSET_BYTES = 512 * 1024 * 1024
 MAX_REDIRECTS = 3
 TIMEOUT_SEC = 8.0
 
-# ---------- 镜像回退（2.1.3） ----------
+# ---------- 统一出站候选与分阶段预算（2.1.24 §1.1 / §1.2） ----------
+# 为什么统一：旧版查单（update_check._fetch_bytes）只有「直连 → 镜像」两条路，
+# 没有显式接代理；而 urllib 默认 opener 会**隐式**读环境变量里的代理——那不是严格直连。
+# 2.1.24 起查单与下载共用同一个候选生成器 `outbound_candidates`：
+#   代理访问原址（有合规回环代理才加入）→ 显式直连原址 → ghfast.top → gh-proxy.com
+# 每次独立查单/下载只调用一次 update_proxy.discover（代理失效不反复探测）。
+#
+# 分阶段预算（单调时钟，每轮分享同一份总限）：
+#   查单总限 25 秒：发现 ≤3s / 代理 ≤4s / 直连 ≤4s / 每个镜像 ≤7s
+MANIFEST_BUDGET_SEC = 25.0
+DISCOVERY_BUDGET_SEC = 3.0
+PROXY_BUDGET_SEC = 4.0
+DIRECT_BUDGET_SEC = 4.0
+MIRROR_BUDGET_SEC = 7.0
+
+# ---------- 镜像回退（2.1.3，2.1.24 保持白名单不变） ----------
 # 为什么需要：本机常年开 FastGithub，它把 github.com / release-assets.githubusercontent.com
 # 都解析到 127.0.0.1，而 release-assets 这一跳它接不了，直连下载必超时。
 # 镜像只从下面这份**硬编码**白名单来，且由清单 URL 前缀拼接生成；
@@ -54,7 +71,12 @@ MIRROR_TIMEOUT_SEC = 60.0
 # 一次下载动作的总预算（直连 + 所有镜像合计）
 DOWNLOAD_TOTAL_BUDGET_SEC = 300.0
 
+# 换源判据：这些内容类错误是"这一路坏了"，值得换下一路；
+# 其余 502（字段非法、地址越界等策略错误）立即停，换源也没意义。
+_RETRYABLE_CONTENT_STAGES = frozenset(("empty", "json", "json_type", "too_large"))
+
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
 
 
 def _invalid(stage: str, **extra) -> "errors.AppError":
@@ -171,6 +193,67 @@ class _RedirectGuard(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+# ---------------------------------------------------------------- 统一出站候选
+
+SOURCE_PROXY = "proxy"
+SOURCE_DIRECT = "direct"
+SOURCE_MIRROR = "mirror"
+
+# 代理/直连按"原址"计时（PROXY_BUDGET_SEC / DIRECT_BUDGET_SEC），镜像按 MIRROR_BUDGET_SEC。
+
+
+def outbound_candidates(url: str, *, proxy_info: dict | None = None) -> list:
+    """生成一次出站尝试的候选序列：代理 → 直连 → 硬编码镜像。**不做任何网络行为**。
+
+    返回 [{via, source, url, host, proxy}]：
+      - via    路径类别：proxy / direct / mirror（写日志与 details 用，不含代理串）
+      - source 具体来源标识：proxy:<host:port> / direct / <镜像主机>
+      - proxy  这条候选使用的代理（None = 显式直连，禁隐式环境代理）
+
+    镜像只由 `mirror_candidates` 按硬编码白名单拼接，清单无法注入镜像；
+    拼出来不合规的镜像地址直接跳过，不带病重试。
+
+    查单与下载共用本函数：每次独立动作只调用一次 `update_proxy.discover`，
+    由调用方把结果传进来（`proxy_info`）或留空在此处发现一次。
+    """
+    seq = []
+    info = proxy_info if proxy_info is not None else up.discover()
+    proxy = (info or {}).get("proxy")
+    if proxy:
+        seq.append({"via": SOURCE_PROXY, "source": "proxy:" + proxy, "url": url,
+                    "host": "", "proxy": proxy})
+    seq.append({"via": SOURCE_DIRECT, "source": SOURCE_DIRECT, "url": url,
+                "host": "", "proxy": None})
+    for host, murl in mirror_candidates(url):
+        try:
+            check_url(murl, allow_asset=True)
+        except errors.AppError:
+            logx.log("update.candidate", "镜像地址不合规，跳过", host=host)
+            continue
+        seq.append({"via": SOURCE_MIRROR, "source": host, "url": murl,
+                    "host": host, "proxy": None})
+    return seq
+
+
+def stage_budget(via: str) -> float:
+    """单条候选的时间预算（秒）。查单与下载共用同一套"每路给多少"口径。"""
+    if via == SOURCE_PROXY:
+        return PROXY_BUDGET_SEC
+    if via == SOURCE_DIRECT:
+        return DIRECT_BUDGET_SEC
+    return MIRROR_BUDGET_SEC
+
+
+def retryable_network(exc: "errors.AppError") -> bool:
+    """网络类（503）可换源；内容类（502）按 stage 白名单判断。"""
+    if exc.http == 503:
+        return True
+    stage = ((exc.details or {}).get("stage") or "")
+    # stage 形如 "<来源标签>_<原因>"，取最后一段原因比对
+    return stage.rsplit("_", 1)[-1] in _RETRYABLE_CONTENT_STAGES
+
+
+
 def _ssl_context():
     """显式接系统信任库：Windows 上 Python 默认不读 Windows 证书存储，
     而 FastGithub 之类工具把根证书装在系统库里。此处不关闭 TLS 校验。"""
@@ -183,31 +266,140 @@ def _ssl_context():
     return ctx
 
 
+class _Attempt:
+    """单次出站的"可关闭句柄"：超时/放弃时由执行器关掉，迟到结果直接丢弃。
+
+    2.1.24 §1.2 实现约束：超时要能关闭可关闭的连接、废弃迟到结果；
+    禁止迟到任务继续写同一份文件（下载侧另有 .part 归属，见 update_dl）。
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._resp = None
+        self.abandoned = False
+
+    def attach(self, resp) -> bool:
+        """接管响应对象。若已被放弃，立即关掉并返回 False（迟到结果不提交）。"""
+        with self._lock:
+            if self.abandoned:
+                try:
+                    resp.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                return False
+            self._resp = resp
+            return True
+
+    def cancel(self) -> None:
+        with self._lock:
+            self.abandoned = True
+            resp = self._resp
+            self._resp = None
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def detach(self) -> None:
+        with self._lock:
+            self._resp = None
+
+
+# 有界执行：同一时刻允许在跑的迟到任务数有上限，饱和时明确失败（不无限堆积线程）。
+_PENDING_LIMIT = 6
+_pending = {"count": 0}
+_pending_guard = threading.Lock()
+
+
+def _acquire_slot() -> bool:
+    with _pending_guard:
+        if _pending["count"] >= _PENDING_LIMIT:
+            return False
+        _pending["count"] += 1
+        return True
+
+
+def _release_slot() -> None:
+    with _pending_guard:
+        if _pending["count"] > 0:
+            _pending["count"] -= 1
+
+
+def _run_bounded(fn, timeout: float):
+    """在独立线程里跑 fn，最多等 timeout 秒。
+
+    返回 (state, value)：state ∈ {"done", "timeout", "saturated", "error"}。
+    超时那一路的句柄会被 cancel()，其结果被丢弃（迟到的成功不算成功）。
+    """
+    if not _acquire_slot():
+        return "saturated", None
+    box = {}
+    done = threading.Event()
+
+    def _worker():
+        try:
+            box["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001 原样带回给调用方判别
+            box["error"] = exc
+        finally:
+            done.set()
+            _release_slot()
+
+    threading.Thread(target=_worker, name="update-fetch", daemon=True).start()
+    if not done.wait(max(0.0, float(timeout))):
+        return "timeout", None
+    if "error" in box:
+        return "error", box["error"]
+    return "done", box.get("value")
+
+
 def _fetch_once(url: str, *, limit: int, allow_asset: bool = False,
-                timeout: float | None = None) -> bytes:
-    """单次 GET（带域名/跳转/大小校验）。供直连与镜像复用。"""
+                timeout: float | None = None, proxy: str | None = None,
+                attempt: "_Attempt | None" = None) -> bytes:
+    """单次 GET（带域名/跳转/大小校验）。供代理/直连/镜像复用。
+
+    2.1.24：`proxy` 显式给出出口——None 表示**显式直连**，用空的 ProxyHandler
+    屏蔽 urllib 的隐式环境代理；绝不改全局 opener。
+    """
     guard = _RedirectGuard(allow_asset=allow_asset)
     https_handler = urllib.request.HTTPSHandler(context=_ssl_context())
-    opener = urllib.request.build_opener(https_handler, guard)
+    opener = urllib.request.build_opener(up.apply_to_opener(proxy), https_handler, guard)
     # 非 ASCII 路径必须百分号编码，否则 urllib 在 ascii 编码阶段直接抛
     quoted = urllib.parse.quote(url, safe=":/?#[]@!$&'()*+,;=%~")
     req = urllib.request.Request(quoted, headers={
         "User-Agent": "DSH-Watchdog/%s (+local update check)" % CURRENT_VERSION,
         "Accept": "application/json, application/octet-stream",
     })
+    budget = float(timeout or TIMEOUT_SEC)
+    deadline = time.monotonic() + budget
+
+    def remaining() -> float:
+        return max(0.0, deadline - time.monotonic())
+
     try:
-        with opener.open(req, timeout=timeout or TIMEOUT_SEC) as resp:
+        with opener.open(req, timeout=max(0.5, budget)) as resp:
+            if attempt is not None and not attempt.attach(resp):
+                raise _unavailable("abandoned", reason="late_result_discarded")
             final = resp.geturl()
             check_url(final, allow_asset=allow_asset)
-            buf = b""
+            buf = bytearray()
             while True:
-                chunk = resp.read(64 * 1024)
+                if attempt is not None and attempt.abandoned:
+                    raise _unavailable("abandoned", reason="late_result_discarded")
+                left = remaining()
+                if left <= 0:
+                    raise _unavailable("timeout", timeoutSec=round(budget, 1))
+                # 小块也立即返回：不要等填满 64 KiB 才算有进展
+                chunk = resp.read1(64 * 1024) if hasattr(resp, "read1") else resp.read(64 * 1024)
                 if not chunk:
                     break
-                buf += chunk
+                buf.extend(chunk)
                 if len(buf) > limit:
                     raise _invalid("too_large", limit=limit)
-            return buf
+            if attempt is not None:
+                attempt.detach()
+            return bytes(buf)
     except errors.AppError:
         raise
     except urllib.error.HTTPError as exc:
@@ -215,37 +407,116 @@ def _fetch_once(url: str, *, limit: int, allow_asset: bool = False,
     except ssl.SSLError as exc:
         raise _unavailable("tls", reason=type(exc).__name__)
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        if isinstance(exc, TimeoutError) or isinstance(exc, socket_timeout()):
+            raise _unavailable("timeout", timeoutSec=round(budget, 1))
         raise _unavailable("network", reason=type(exc).__name__)
 
 
-def _fetch_bytes(url: str, *, limit: int, allow_asset: bool = False) -> bytes:
-    """先直连（快速失败），失败按硬编码镜像白名单依次重试。
+def socket_timeout():
+    """socket.timeout 在 py3.10+ 就是 TimeoutError 的别名；独立取一次便于判别。"""
+    import socket as _socket
+    return _socket.timeout
 
-    2.1.3：本机 FastGithub 把 github.com / raw.githubusercontent.com 都指向 127.0.0.1，
-    直连必然失败；镜像域名解析到真实 IP，因此清单获取也要能走镜像。
+
+def _fetch_bytes(url: str, *, limit: int, allow_asset: bool = False,
+                 budget: float | None = None) -> bytes:
+    """按统一候选序列取回正文：代理 → 显式直连 → ghfast.top → gh-proxy.com。
+
+    2.1.24 §1.2 查单预算：整轮单调时钟总限 `budget`（默认 25 秒），
+    发现 ≤3s / 代理 ≤4s / 直连 ≤4s / 每个镜像 ≤7s，每跳、首字节与读取共享该路剩余时间。
+    每条候选最多试一次，收到有效正文字节即返回。
+
+    分类：连接、超时、证书失败、HTTP 非成功、断流 → 换下一路（不降级 TLS）；
+    空体、网关 HTML、坏 JSON、超限 → 也换下一路（解析纳入逐源尝试）；
+    合法 JSON 但字段/原址/越界等策略错误 → 立即停（换源无意义）。
+    耗尽时内容错误优先，否则报网络错误；绝不假报"已是最新"。
     """
-    try:
-        return _fetch_once(url, limit=limit, allow_asset=allow_asset,
-                           timeout=DIRECT_TIMEOUT_SEC)
-    except errors.AppError as first:
-        if first.http != 503:
-            raise                      # 内容类错误：换镜像也没意义
-        last = first
-    for host, murl in mirror_candidates(url):
-        try:
-            check_url(murl, allow_asset=allow_asset)
-        except errors.AppError:
+    total = float(budget if budget is not None else MANIFEST_BUDGET_SEC)
+    started = time.monotonic()
+    deadline = started + total
+
+    def remaining() -> float:
+        return max(0.0, deadline - time.monotonic())
+
+    # 发现阶段单独计时（不占满整轮），代理失效不反复探测：整轮只 discover 一次
+    discover_deadline = time.monotonic() + min(DISCOVERY_BUDGET_SEC, remaining())
+    state, info = _run_bounded(lambda: up.discover(deadline=discover_deadline),
+                               max(0.1, min(DISCOVERY_BUDGET_SEC, remaining())))
+    proxy_info = info if state == "done" and isinstance(info, dict) else {"proxy": None, "via": ""}
+    if state != "done":
+        logx.log("update.fetch", "代理发现未在预算内完成，按无代理处理", state=state)
+
+    last_net = None
+    last_invalid = None
+    attempted = []
+    for cand in outbound_candidates(url, proxy_info=proxy_info):
+        left = remaining()
+        if left <= 0.2:
+            logx.log("update.fetch", "预算耗尽，停止换源", tried=len(attempted))
+            break
+        via = cand["via"]
+        route_budget = min(stage_budget(via), left)
+        attempt = _Attempt()
+
+        def _do(c=cand, t=route_budget, a=attempt):
+            return _fetch_once(c["url"], limit=limit, allow_asset=allow_asset,
+                               timeout=t, proxy=c["proxy"], attempt=a)
+
+        t0 = time.monotonic()
+        state, value = _run_bounded(_do, route_budget)
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        attempted.append(cand["source"])
+        if state == "timeout":
+            attempt.cancel()           # 关连接，迟到结果丢弃
+            last_net = _unavailable("timeout", via=via,
+                                    timeoutSec=round(route_budget, 1))
+            logx.log("update.fetch", "来源超时，转下一路", via=via,
+                     source=cand["source"], ms=elapsed_ms)
             continue
+        if state == "saturated":
+            last_net = _unavailable("busy", via=via, reason="pending_limit")
+            logx.log("update.fetch", "并发占满，停止换源", via=via)
+            break
+        if state == "error":
+            exc = value
+            if not isinstance(exc, errors.AppError):
+                exc = _unavailable("network", via=via, reason=type(exc).__name__)
+            if retryable_network(exc):
+                if exc.http == 503:
+                    last_net = exc
+                else:
+                    last_invalid = exc
+                logx.log("update.fetch", "来源失败，转下一路", via=via,
+                         source=cand["source"], ms=elapsed_ms,
+                         stage=(exc.details or {}).get("stage"))
+                continue
+            logx.log("update.fetch", "策略错误，立即停止", via=via,
+                     source=cand["source"], stage=(exc.details or {}).get("stage"))
+            raise exc
+        # state == "done"：拿到正文（解析由调用方做，解析失败再换源）
         try:
-            return _fetch_once(murl, limit=limit, allow_asset=allow_asset,
-                               timeout=MIRROR_TIMEOUT_SEC)
+            validate_manifest(value)
         except errors.AppError as exc:
-            if exc.http != 503:
-                raise
-            last = exc
-            logx.log("update.fetch", "清单来源失败，转下一个镜像", host=host,
-                     stage=(exc.details or {}).get("stage"))
-    raise last
+            if retryable_network(exc):
+                last_invalid = exc
+                logx.log("update.fetch", "正文不合法，转下一路", via=via,
+                         source=cand["source"], stage=(exc.details or {}).get("stage"))
+                continue
+            raise
+        if cand["via"] != SOURCE_DIRECT:
+            logx.log("update.fetch", "清单已取得", via=via, source=cand["source"],
+                     ms=elapsed_ms, bytes=len(value))
+        return value
+
+    if last_invalid is not None:
+        raise last_invalid
+    if last_net is not None:
+        details = dict(last_net.details or {})
+        details["attempted"] = attempted
+        details["via"] = "none"
+        raise errors.AppError(last_net.http, last_net.code, last_net.message, details)
+    raise _unavailable("no_source", attempted=attempted, via="none")
+
 
 
 # ---------------------------------------------------------------- 版本比较

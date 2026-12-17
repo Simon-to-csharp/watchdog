@@ -213,9 +213,13 @@ def main() -> int:
         proc = start_proc(data_dir, PORT)
         status, meta = call("GET", "/status", wb=None)
         d = (meta or {}).get("data") or {}
-        check("S1 /status 版本 2.1.23 且 port=18822",
-              status == 200 and d.get("version") == "2.1.23" and d.get("port") == PORT,
-              "version=%s port=%s" % (d.get("version"), d.get("port")))
+        # 2.1.24：版本断言不再写死（旧断言写死 2.1.23，每升一版都会假红）；
+        # 判据改为「/status 报的版本 == 源码 version.py」，端口仍必须精确等于 PORT。
+        from src.version import VERSION as _SRC_VERSION
+        check("S1 /status 版本与源码一致（%s）且 port=%d" % (_SRC_VERSION, PORT),
+              status == 200 and d.get("version") == _SRC_VERSION and d.get("port") == PORT,
+              "version=%s expect=%s port=%s"
+              % (d.get("version"), _SRC_VERSION, d.get("port")))
         check("S2 schema=7", ((d.get("db") or {}).get("schema") == 7),
               "schema=%s" % ((d.get("db") or {}).get("schema")))
         st_, conn_out = call("POST", "/v2/connection",

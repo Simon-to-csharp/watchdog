@@ -578,9 +578,9 @@ def _validate_specs(specs):
                 problems.append("%s 缺 %s" % (where, key))
         if spec.get("auth") not in routes.AUTH_MODES:
             problems.append("%s auth 非 none/session/owner" % where)
-        for group in ("q", "body"):
+        for group in ("q", "body", "headers"):
             for item in spec.get(group) or []:
-                if not isinstance(item, (list, tuple)) or len(item) != 3 or not all(item):
+                if not isinstance(item, (list, tuple)) or len(item) < 3 or not all(item[:3]):
                     problems.append("%s 的 %s 项描述不完整：%r" % (where, group, item))
         for name in spec.get("qreq") or []:
             if name not in routes.query_names(spec):
@@ -630,6 +630,11 @@ def build(version):
         for item in spec.get("q") or []:
             params.append(_param(item[0], "query", item[1], item[2],
                                  required=item[0] in required_q))
+        # 2.1.24 §1.3：可选请求头（X-Update-Expected）。只进契约文档，不进运行期白名单——
+        # 未声明的头本来就不会被 handler 读取，多声明一个头不影响任何既有调用。
+        for item in spec.get("headers") or []:
+            params.append(_param(item[0], "header", item[1], item[2],
+                                 required=bool(item[3]) if len(item) > 3 else False))
         status = STATUS_DEFAULT.get((spec["m"], template), 200)
         responses = {}
         if spec.get("raw"):

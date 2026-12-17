@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import threading
 import time
 import tkinter as tk
@@ -63,6 +64,88 @@ def _screen_scale(root: tk.Misc) -> float:
 def _short(text: str, n: int = 8) -> str:
     text = text or ""
     return text[-n:] if len(text) > n else text
+
+
+# 2.1.24 §4：角色显示标题的识别规则——「三个角色键之一 + 恰好 14 位数字」。
+# 命中就整串显示（不截断），因为它本身就是给人看的可读串（例 testing20261217132900）。
+_DISPLAY_TITLE_RE = re.compile(r"^(thinking|coding|testing)\d{14}$")
+# 旧租约的 short_name 可能是随机别名（不具语义），显示成这个占位更好读。
+UNNAMED_SESSION = "未命名会话"
+
+
+def is_display_title(text: str) -> bool:
+    return bool(_DISPLAY_TITLE_RE.match((text or "").strip()))
+
+
+def handshake_short_name(item: dict) -> str:
+    """决定一条握手左侧显示什么。
+
+    优先级（2.1.24 §4）：
+      1. shortName 是「角色键 + 14 位数字」→ 整串（冻结标题，改名失败也用它）；
+      2. shortName 有值（旧租约原值）→ **原值可读展示**，不截断语义、不迁移不回填；
+      3. 没有 shortName → 沿用 WB 原有回退（wbSessionId 尾码）；
+      4. 旧的无语义随机别名（通用随机串）→ 「未命名会话」占位。
+    """
+    short = (item.get("shortName") or "").strip()
+    if short and is_display_title(short):
+        return short
+    if short and _looks_random_alias(short):
+        return UNNAMED_SESSION
+    if short:
+        return short
+    return _short(item.get("wbSessionId") or "", 6)
+
+
+def handshake_tooltip(it: dict) -> str:
+    """握手行的悬浮详情（2.1.24 §4）。
+
+    保留完整 WB / instance / DSH / lease / generation / workspace，并加 shortName；
+    实际 DSH ID 只在详情里（列表行只显示尾码）。
+    """
+    return ("wb=%s\ninstance=%s\ndsh=%s\nlease=%s\ngen=%s\nworkspace=%s\nshortName=%s"
+            % (it.get("wbSessionId"), it.get("instanceId"), it.get("dshSessionId"),
+               it.get("leaseId"), it.get("generation"), it.get("workspaceId"),
+               (it.get("shortName") or "").strip() or UNNAMED_SESSION))
+
+
+def _looks_random_alias(text: str) -> bool:
+    """判断是不是旧版本那种无语义随机别名。
+
+    旧 fallback 是 `<dshSessionId 最后 8 位>`（含连字符/十六进制尾巴），既不是角色名、
+    也不是人给的名字。判定只用"看起来像 ID 尾巴"这一条，绝不猜测真实语义。
+    """
+    t = (text or "").strip()
+    if not t or len(t) > 24:
+        return False
+    if is_display_title(t) or t in ROLE_KEYS:
+        return False
+    # 只有十六进制/连字符/下划线、且没有可读片段 → 视为随机别名
+    return bool(re.fullmatch(r"[0-9a-fA-F\-_]+", t))
+
+
+def handshake_line(it: dict, now_ms: int) -> dict:
+    """把一条握手渲染成列表行文本（纯函数，便于无 GUI 断言）。
+
+    返回 {left, oneLine, twoLine, useTwoLine, tooltip, longTitle}。
+    - 左端是「角色键+14 位数字」时整串显示，不两端各截 6 位；
+    - 窄窗（粗估字符宽度）把时长移到次行，松手按钮保宽。
+    """
+    held = max(0, int(now_ms) - int(it.get("createdAt") or now_ms))
+    left_ms = it.get("remainingMs")
+    left_text = handshake_short_name(it)
+    dur_text = "已握 %s · 剩 %s" % (
+        _fmt_dur(held),
+        ("%d分" % max(1, int(left_ms) // 60000)) if left_ms is not None else "--")
+    tail = _short(it.get("dshSessionId"), 6)
+    one_line = "%s ↔ %s · %s" % (left_text, tail, dur_text)
+    two_line = "%s ↔ %s\n%s" % (left_text, tail, dur_text)
+    long_title = is_display_title((it.get("shortName") or "").strip())
+    # 粗估宽度：整串标题 + 会话尾码 + 时长在 540 宽度下大约 46 列；
+    # 宁可早换行，也不让松手按钮被挤出可视区。
+    return {"left": left_text, "oneLine": one_line, "twoLine": two_line,
+            "useTwoLine": bool(long_title and len(one_line) > 46),
+            "tooltip": handshake_tooltip(it), "longTitle": long_title,
+            "duration": dur_text}
 
 
 def _fmt_dur(ms: int) -> str:
@@ -137,6 +220,11 @@ class Window:
         self._busy_update = False
         self._update_data: dict = {}
         self._update_pkg: dict = {}
+        # 2.1.24 §1.3：更新与清理互斥（界面层锁）。从「更新动作开始」到「更新动作结束」、
+        # 从「清理统计」到「清理确认结束」都锁住另一入口，防连点与并发点击。
+        # 注意：只有界面锁挡不住并发 API，服务端另有进程级维护门（409 忙）。
+        self._update_lock_until: str = ""      # "" | "check" | "download" | "install"
+        self._cleanup_lock_until: str = ""     # "" | "preview" | "run"
         # 一键清理（2.1.5）
         self._busy_cleanup = False
         # 会话角色面板（2.0.8）：目录缓存 + 标签表 + 加载代次（过期响应丢弃）
@@ -1014,19 +1102,13 @@ class Window:
         for it in items:
             row = tk.Frame(self.w["hs_inner"])
             row.pack(fill="x", pady=1)
-            held = now - int(it.get("createdAt") or now)
-            left = it.get("remainingMs")
-            text = "%s ↔ %s · 已握 %s · 剩 %s" % (
-                _short(it.get("shortName") or it.get("wbSessionId"), 6),
-                _short(it.get("dshSessionId"), 6),
-                _fmt_dur(held),
-                ("%d分" % max(1, int(left) // 60000)) if left is not None else "--")
-            lab = tk.Label(row, text=text, font=FONT_SM, anchor="w")
+            # 2.1.24 §4：文本渲染统一走 handshake_line（无 GUI 也能断言同一份口径）：
+            # 角色冻结标题整串显示、时长窄窗次行、tooltip 完整 ID + shortName。
+            line = handshake_line(it, now)
+            lab = tk.Label(row, text=(line["twoLine"] if line["useTwoLine"] else line["oneLine"]),
+                           font=FONT_SM, anchor="w", justify="left")
             lab.pack(side="left", fill="x", expand=True)
-            full = "wb=%s\ninstance=%s\ndsh=%s\nlease=%s\ngen=%s\nworkspace=%s" % (
-                it.get("wbSessionId"), it.get("instanceId"), it.get("dshSessionId"),
-                it.get("leaseId"), it.get("generation"), it.get("workspaceId"))
-            lab.bind("<Enter>", lambda e, t=full: self.tip.show(t, e.x_root, e.y_root))
+            lab.bind("<Enter>", lambda e, t=line["tooltip"]: self.tip.show(t, e.x_root, e.y_root))
             lab.bind("<Leave>", lambda e: self.tip.hide())
             btn = ttk.Button(row, text="松手", width=6,
                              command=lambda i=it: self.do_release(i.get("leaseId"),
@@ -1278,12 +1360,41 @@ class Window:
         self.w["update_download"].configure(state=dl)
         self.w["update_install"].configure(state=ins)
 
+    # ---------- 更新/清理互斥（2.1.24 §1.3） ----------
+
+    def _cleanup_busy_for_update(self) -> bool:
+        return bool(self._cleanup_lock_until) or self._busy_cleanup
+
+    def _update_busy_for_cleanup(self) -> bool:
+        return bool(self._update_lock_until) or self._busy_update
+
+    def _sync_update_buttons(self) -> None:
+        """按当前锁状态刷新更新区按钮：被清理占用时一律禁点（含检查按钮）。"""
+        blocked = self._cleanup_busy_for_update()
+        try:
+            self.w["update_btn"].configure(state="disabled" if blocked else "normal")
+            if blocked:
+                self.w["update_download"].configure(state="disabled")
+                self.w["update_install"].configure(state="disabled")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _sync_cleanup_button(self) -> None:
+        """按当前锁状态刷新清理按钮：更新动作进行中一律禁点。"""
+        blocked = self._update_busy_for_cleanup()
+        try:
+            self.w["cleanup_btn"].configure(state="disabled" if blocked else "normal")
+        except Exception:  # noqa: BLE001
+            pass
+
     def do_update_check(self) -> None:
         """只读检查。失败绝不显示成「已是最新」。"""
-        if self._busy_update:
+        if self._busy_update or self._cleanup_busy_for_update():
             return
         self._busy_update = True
+        self._update_lock_until = "check"
         self.w["update_btn"].configure(state="disabled")
+        self._sync_cleanup_button()
         self._update_state("检查中…", "正在读取清单")
 
         def work():
@@ -1297,16 +1408,24 @@ class Window:
 
     def _on_update(self, action: str, payload) -> None:
         self._busy_update = False
+        self._update_lock_until = ""
         self.w["update_btn"].configure(state="normal")
+        self._sync_cleanup_button()
         if action == "update_err":
             code = getattr(payload, "code", "UI_ERROR")
             message = getattr(payload, "message", "") or ""
+            # 重查失败要清空旧包态：否则上一次的「已验包」还会让安装按钮可点，
+            # 用户以为装的是这次的包（2.1.24 §1.3 UI 顺序）。
+            self._update_data = {}
+            self._update_pkg = {}
             self._update_state("检查更新失败", "读取更新清单失败：%s — %s" % (code, message),
                                fg="#b00020")
             logx.log("ui.update", "检查更新失败", code=code)
             return
         data = payload or {}
         self._update_data = data
+        # 每次重查都清空旧包态：清单可能已变化，旧的 path/sha 不再代表这次的包
+        self._update_pkg = {}
         cur = data.get("currentVersion") or self.version
         latest = data.get("latestVersion") or "?"
         if not data.get("hasUpdate"):
@@ -1330,16 +1449,19 @@ class Window:
         data = self._update_data or {}
         if not data.get("hasUpdate") or not data.get("eligible"):
             return
-        if self._busy_update:
+        if self._busy_update or self._cleanup_busy_for_update():
             return
         self._busy_update = True
+        self._update_lock_until = "download"
         self.w["update_btn"].configure(state="disabled")
         self.w["update_download"].configure(state="disabled")
+        self._sync_cleanup_button()
         self._update_state("下载中…", "正在下载 %s" % (data.get("latestVersion") or ""))
+        expected = self.api.expected_value(data)
 
         def work():
             try:
-                out = self.api.update_download()
+                out = self.api.update_download(expected)
                 self.actions.put(("update_dl_ok", out))
             except UiApiError as exc:
                 self.actions.put(("update_dl_err", exc))
@@ -1348,10 +1470,14 @@ class Window:
 
     def _on_update_download(self, action: str, payload) -> None:
         self._busy_update = False
+        self._update_lock_until = ""
         self.w["update_btn"].configure(state="normal")
+        self._sync_cleanup_button()
         if action == "update_dl_err":
             code = getattr(payload, "code", "UI_ERROR")
             message = getattr(payload, "message", "") or ""
+            # 失败恢复检查入口（§1.3）：清空包态，允许重新检查/下载
+            self._update_pkg = {}
             self._update_state("下载失败", "下载并校验失败：%s — %s" % (code, message),
                                fg="#b00020")
             logx.log("ui.update", "下载失败", code=code)
@@ -1368,6 +1494,14 @@ class Window:
         pkg = self._update_pkg or {}
         if not pkg.get("path"):
             return
+        if self._busy_update or self._cleanup_busy_for_update():
+            return
+        # 2.1.24 §1.3：下载成功回包必须 verified=true 且三项齐全，才允许进入安装。
+        if not pkg.get("verified") or not pkg.get("sha256") or not int(pkg.get("bytes") or 0):
+            self._update_state("包状态不完整", "请重新「下载并校验」后再安装。",
+                               dl="disabled", ins="disabled", fg="#b00020")
+            self._update_pkg = {}
+            return
         old = (self._update_data or {}).get("currentVersion") or self.version
         new = pkg.get("version") or "?"
         ok = messagebox.askyesno(
@@ -1376,16 +1510,21 @@ class Window:
             "期间界面不可用；数据目录会先做一致性备份。\n\n继续？" % (old, new),
             parent=self.root)
         if not ok:
+            # 取消安装：**保留已验包**（用户随时可以再点一次更新，不必重新下载）
             self._update_state("已取消安装", "包已下载并校验，未做任何改动。",
                                dl="disabled", ins="normal", fg="#b06000")
             return
+        self._busy_update = True
+        self._update_lock_until = "install"
         self.w["update_install"].configure(state="disabled")
         self.w["update_btn"].configure(state="disabled")
+        self._sync_cleanup_button()
         self._update_state("安装中…", "正在调用本机升级脚本")
+        expected = self.api.expected_value(self._update_data or {})
 
         def work():
             try:
-                out = self.api.update_install()
+                out = self.api.update_install(expected)
                 self.actions.put(("update_ins_ok", out))
             except UiApiError as exc:
                 self.actions.put(("update_ins_err", exc))
@@ -1393,13 +1532,26 @@ class Window:
         threading.Thread(target=work, name="update-ins", daemon=True).start()
 
     def _on_update_install(self, action: str, payload) -> None:
+        self._busy_update = False
+        self._update_lock_until = ""
+        self._sync_cleanup_button()
         if action == "update_ins_err":
             code = getattr(payload, "code", "UI_ERROR")
             message = getattr(payload, "message", "") or ""
-            self._update_state("安装未启动", "%s — %s" % (code, message),
-                               dl="disabled", ins="normal", fg="#b00020")
+            # 失败恢复检查入口（§1.3）：包态保留，用户可重查后重试；
+            # 若错误明确指向"包没了/不符"，则清空包态并要求重新下载。
+            if code in ("UPDATE_MANIFEST_INVALID", "INVALID_REQUEST", "MAINTENANCE_BUSY"):
+                self._update_pkg = {}
+                self.w["update_btn"].configure(state="normal")
+                self._update_state("安装未启动", "%s — %s（请重新检查更新或重新下载）"
+                                   % (code, message), fg="#b00020")
+            else:
+                self._update_state("安装未启动", "%s — %s" % (code, message),
+                                   dl="disabled", ins="normal" if self._update_pkg else "disabled",
+                                   fg="#b00020")
             logx.log("ui.update", "安装未启动", code=code)
             return
+        # 安装已启动 ≠ 升级成功（§1.3）：文案只说"已启动"，最终状态要查 /v2/update/status
         self._update_state("安装已启动",
                            "升级脚本已作为独立进程运行；看门狗会被关闭并重启，请稍候。",
                            fg="#0a6b2d")
@@ -1464,8 +1616,17 @@ class Window:
         """先 dryRun 取数，弹二次确认，确认后才真删。"""
         if self._busy_cleanup:
             return
+        # 2.1.24 §1.3：更新动作进行中不许点清理（界面锁；服务端另有维护门 409）
+        if self._update_busy_for_cleanup():
+            self.w["cleanup_hint"].configure(
+                text="更新操作进行中，请等它结束后再清理", fg="#b06000")
+            return
         self._busy_cleanup = True
+        # 从「统计」到「确认结束」全程锁住更新入口：统计与真删之间若有更新动作插入，
+        # 预览里的"将删除 N 个"就与实际不符，也可能把刚验过的包算进删除列表。
+        self._cleanup_lock_until = "preview"
         self.w["cleanup_btn"].configure(state="disabled")
+        self._sync_update_buttons()
         self.w["cleanup_hint"].configure(text="正在统计…", fg="#333")
 
         def work():
@@ -1490,7 +1651,9 @@ class Window:
                                                 self._fmt_mb(item.get("bytesFreed") or 0)))
         if not parts:
             self._busy_cleanup = False
+            self._cleanup_lock_until = ""
             self.w["cleanup_btn"].configure(state="normal")
+            self._sync_update_buttons()
             self.w["cleanup_hint"].configure(text="没有可清理的内容", fg="#555")
             return
 
@@ -1505,15 +1668,21 @@ class Window:
         ok = messagebox.askyesno("确认清理", ask, parent=self.root)
         if not ok:
             self._busy_cleanup = False
+            self._cleanup_lock_until = ""
             self.w["cleanup_btn"].configure(state="normal")
+            self._sync_update_buttons()
             self.w["cleanup_hint"].configure(text="已取消，未删除任何内容", fg="#b06000")
             return
+        self._cleanup_lock_until = "run"
         self.w["cleanup_hint"].configure(text="正在清理…", fg="#333")
+        # 2.1.24 §1.3：本次清理会不会动 updates？动过就必须废弃 UI 已验包，
+        # 否则安装按钮还会指向一个已被删掉的文件（或与清理前不一致的现场）。
+        touched_updates = bool(int((scopes.get("updates") or {}).get("deleted") or 0))
 
         def work():
             try:
                 out = self.api.cleanup(dry_run=False) or {}
-                self.actions.put(("cleanup_done", out))
+                self.actions.put(("cleanup_done", (out, touched_updates)))
             except UiApiError as exc:
                 self.actions.put(("cleanup_err", exc))
 
@@ -1521,23 +1690,41 @@ class Window:
 
     def _on_cleanup_done(self, payload) -> None:
         self._busy_cleanup = False
+        self._cleanup_lock_until = ""
         self.w["cleanup_btn"].configure(state="normal")
-        data = payload or {}
+        self._sync_update_buttons()
+        if isinstance(payload, tuple) and len(payload) == 2:
+            data, touched_updates = payload
+        else:
+            data, touched_updates = (payload or {}), False
+        data = data or {}
         total = int(data.get("bytesFreedTotal") or 0)
         deleted = 0
         skipped = 0
         for item in (data.get("scopes") or {}).values():
             deleted += int(item.get("deleted") or 0)
             skipped += len(item.get("skipped") or [])
+        # 以服务器实际返回为准复核一次：真删了 updates 也要废弃已验包
+        if int(((data.get("scopes") or {}).get("updates") or {}).get("deleted") or 0):
+            touched_updates = True
         msg = "已释放 %s（删除 %d 个文件）" % (self._fmt_mb(total), deleted)
         if skipped:
             msg += "；%d 项跳过" % skipped
+        if touched_updates:
+            # 已验包可能已被删除：清掉包态并把更新区恢复成"未检查"，提示重新检查
+            self._update_pkg = {}
+            self._update_data = {}
+            self._update_state("未检查", "清理动过下载缓存，请重新检查更新。", fg="#b06000")
+            msg += "；下载缓存已清理，请重新检查更新"
         self.w["cleanup_hint"].configure(text=msg, fg="#0a6b2d")
-        logx.log("ui.cleanup", "一键清理完成", bytes=total, deleted=deleted, skipped=skipped)
+        logx.log("ui.cleanup", "一键清理完成", bytes=total, deleted=deleted, skipped=skipped,
+                 updatesTouched=touched_updates)
 
     def _on_cleanup_err(self, payload) -> None:
         self._busy_cleanup = False
+        self._cleanup_lock_until = ""
         self.w["cleanup_btn"].configure(state="normal")
+        self._sync_update_buttons()
         code = getattr(payload, "code", "UI_ERROR")
         message = getattr(payload, "message", "") or ""
         self.w["cleanup_hint"].configure(text="清理失败：%s — %s" % (code, message), fg="#b00020")
@@ -1845,6 +2032,55 @@ def selftest(win: Window, shot_path: str | None = None) -> int:
         win._busy_cleanup = False
         try:
             win.w["cleanup_btn"].configure(state="normal")
+        except Exception:  # noqa: BLE001
+            pass
+    # 2.1.24 §1.3：更新/清理互斥（界面锁）——锁上后另一入口必须立刻不可点，
+    # 解锁后必须恢复。这里只动内存标志与控件状态，不发任何请求。
+    try:
+        win._cleanup_lock_until = "preview"
+        win._sync_update_buttons()
+        if str(win.w["update_btn"].cget("state")) != "disabled":
+            problems.append("清理统计中「检查更新」仍可点（界面锁失效）")
+        if str(win.w["cleanup_btn"].cget("state")) not in ("normal", "disabled"):
+            problems.append("清理锁状态下按钮状态异常")
+        win._cleanup_lock_until = ""
+        win._sync_update_buttons()
+        if str(win.w["update_btn"].cget("state")) != "normal":
+            problems.append("清理结束「检查更新」未恢复可点")
+        win._update_lock_until = "download"
+        win._sync_cleanup_button()
+        if str(win.w["cleanup_btn"].cget("state")) != "disabled":
+            problems.append("更新动作中「清理」仍可点（界面锁失效）")
+        win._update_lock_until = ""
+        win._sync_cleanup_button()
+        if str(win.w["cleanup_btn"].cget("state")) != "normal":
+            problems.append("更新结束「清理」未恢复可点")
+    except Exception as e:  # noqa: BLE001
+        problems.append("更新/清理互斥断言抛异常: %s" % e)
+    finally:
+        win._cleanup_lock_until = ""
+        win._update_lock_until = ""
+    # 2.1.24 §4：握手渲染（纯函数口径 + 真控件）
+    try:
+        sample = [{"shortName": "testing20261217132900", "dshSessionId": "session-aaaa1111",
+                   "wbSessionId": "wb-aaaaaaaaaa", "instanceId": "inst-selftest",
+                   "leaseId": "lease-selftest", "generation": 1,
+                   "workspaceId": "ws-selftest",
+                   "createdAt": int(time.time() * 1000) - 60000, "remainingMs": 540000}]
+        line = handshake_line(sample[0], int(time.time() * 1000))
+        if line["left"] != "testing20261217132900":
+            problems.append("握手行未整串显示角色时间标题：%r" % line["left"])
+        if "shortName=" not in line["tooltip"]:
+            problems.append("握手 tooltip 缺 shortName")
+        win._render_handshakes(sample)
+        win.root.update()
+        if not win._hs_rows:
+            problems.append("握手列表未渲染出任何行")
+    except Exception as e:  # noqa: BLE001
+        problems.append("握手渲染断言抛异常: %s" % e)
+    finally:
+        try:
+            win._render_handshakes([])
         except Exception:  # noqa: BLE001
             pass
     if not win.w["conn_label"].cget("text"):

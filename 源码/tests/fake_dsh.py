@@ -52,6 +52,13 @@ class _State:
         # 并把 session cursor **同步降到 truncate_to**（与真实上游截断会话一致：cursor 会掉）。
         self.truncate_to = None
         self.cursor = 0
+        # 2.1.24 需求 2：session/rename 故障注入（默认 0 = 完全旧行为）
+        #   rename_fail_times: 前 N 次 rename 抛上游错误（模拟拒绝改名）
+        #   rename_delay_sec : rename 每次延迟多少秒（模拟超时；上层 2 秒上限）
+        #   rename_echo_wrong: True 时回执里的 title 与请求不一致（模拟回执不符）
+        self.rename_fail_times = 0
+        self.rename_delay_sec = 0.0
+        self.rename_echo_wrong = False
 
     def truncate(self, sid: str, keep_to: int) -> None:
         """2.1.23 D-B4/D-B5：把会话截断到 seq <= keep_to，并把 cursor 同步降下来。
@@ -319,8 +326,15 @@ class FakeDsh:
                 if method == "session/rename":
                     sid = req.get("sessionId")
                     st.ensure(sid)
-                    st.sessions[sid]["title"] = req.get("title") or ""
-                    return {"title": req.get("title"), "seq": st.sessions[sid]["cursor"]}
+                    if st.rename_delay_sec:
+                        time.sleep(float(st.rename_delay_sec))
+                    if st.rename_fail_times > 0:
+                        st.rename_fail_times -= 1
+                        raise RuntimeError("injected session/rename failure")
+                    title = req.get("title") or ""
+                    st.sessions[sid]["title"] = title
+                    echo = (title + "-mismatch") if st.rename_echo_wrong else title
+                    return {"title": echo, "seq": st.sessions[sid]["cursor"]}
                 return {}
 
         FakeDsh_token = self.token
