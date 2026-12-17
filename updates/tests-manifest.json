@@ -1,0 +1,62 @@
+{
+  "version": "2.1.23",
+  "count": 39,
+  "files": {
+    "tests/_c6_diag.py": "aedfeeb5b9f1c5a0",
+    "tests/_d9_migrate_probe.py": "be6693dc582c9234",
+    "tests/_harness223.py": "6399d7bb04bfbc35",
+    "tests/_iso223.py": "765f08753b3daa8b",
+    "tests/conn_validation.py": "89f313d4d97e59c5",
+    "tests/fake_dsh.py": "dfb8b834ceb04112",
+    "tests/m1_accept.py": "a89e516a1cc48649",
+    "tests/m2_store.py": "33f8bf44fb885afd",
+    "tests/m3_api.py": "d1890bc869b75530",
+    "tests/run_e_suites_223.py": "a59e55d36e2938de",
+    "tests/test_login_mock.py": "03b412530c896b4e",
+    "tests/v207_accept.py": "9c7fd78e0f47f793",
+    "tests/v209_accept.py": "4d9edd619cca22f5",
+    "tests/v209_make_evidence.py": "24b0f30c6e579732",
+    "tests/v209_real402.py": "840c03fce276ebf2",
+    "tests/v209_zip_verify.py": "9c68008a659c1909",
+    "tests/v217_usage_accept.py": "9492cb653b3471c9",
+    "tests/v218_accept.py": "efc7c5d414bf7c71",
+    "tests/v219_cleanup_accept.py": "f773908a7e770940",
+    "tests/v219_mutation_fixture.py": "f68977360b0f1e04",
+    "tests/v219_spawn_attempts.py": "9933133551c179db",
+    "tests/v220_accept.py": "7404a26494d9f697",
+    "tests/v221_dl_slow.py": "2808ccc4176f66dd",
+    "tests/v222_b4_rework2_accept.py": "6f677589000057ab",
+    "tests/v222_crw1_probe.py": "fca5dcd171d68507",
+    "tests/v222_crw1b_cross_owner.py": "470a1ab3ed080c34",
+    "tests/v222_recovery_accept.py": "9e50652c43eca497",
+    "tests/v222_rework_accept.py": "3526477b8a1c4180",
+    "tests/v222_stage_cd_accept.py": "7978e877c99c7ffe",
+    "tests/v223_c_real_dsh.py": "c42840767dbc7c37",
+    "tests/v223_c_testing_green.py": "e445df6f3515238b",
+    "tests/v223_c_ui_check.py": "22a9792d3c12a894",
+    "tests/v223_d_obs_green.py": "5a9389391a8219f5",
+    "tests/v223_obs1_close.py": "16cc757ca9c98d76",
+    "tests/v223_obs2_exit_codes.py": "40be3ded4df42424",
+    "tests/v223_obs_e2_injection.py": "9fc8d8e852d5361d",
+    "tests/v223_r_pairing_red.py": "25eb9cff6ef723f5",
+    "tests/v223_readonly_dir.py": "16687ed3d12a85cc",
+    "tests/v223_testing_role_red.py": "042b7a539f8e852f"
+  },
+  "auditIssues": {
+    "tests/_iso223.py": [
+      "7790 出现在非禁止语境：ck(\"E1-5 用 7790 应被拒\", False, \"没抛异常\")"
+    ],
+    "tests/v220_accept.py": [
+      "7790 出现在非禁止语境：port=7790, instance_id=\"inst-test\", dsh_connected="
+    ],
+    "tests/v222_stage_cd_accept.py": [
+      "7790 出现在非禁止语境：\"127.0.0.1:7790/v2/session/events\" not in wc"
+    ],
+    "tests/v223_c_testing_green.py": [
+      "7790 出现在非禁止语境：阶段 A 的 `v223_testing_role_red.py` 里 T-1/T-2 打的是**现"
+    ],
+    "tests/v223_testing_role_red.py": [
+      "7790 出现在非禁止语境：PROD = \"http://127.0.0.1:7790\""
+    ]
+  }
+}

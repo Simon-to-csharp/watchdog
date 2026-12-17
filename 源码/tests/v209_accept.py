@@ -416,10 +416,12 @@ def batch_c(base: str, H: dict) -> None:
     out("## 批次 C：投递 outcome 与失败通知")
     out("=" * 78)
 
-    # C1 schema 版本
-    st, t = show("GET", "/status", note="C1 db.schema 必须是 4")
+    # C1 schema 版本（2.1.17 起是 5；取本版 SCHEMA_VERSION，不再写死）
+    import src.store as _st
+    st, t = show("GET", "/status", note="C1 db.schema 必须是当前 SCHEMA_VERSION")
     d = jload(t).get("data") or {}
-    check("C1 schema 版本 = 4", (d.get("db") or {}).get("schema") == 4,
+    check("C1 schema 版本 = %d" % _st.SCHEMA_VERSION,
+          (d.get("db") or {}).get("schema") == _st.SCHEMA_VERSION,
           str(d.get("db")))
 
     conn = sqlite3.connect(DB)
@@ -552,8 +554,8 @@ def batch_c(base: str, H: dict) -> None:
         try:
             st, t = call("GET", "/status", base=base2)
             d = jload(t).get("data") or {}
-            check("C5 schema 3→4 迁移启动成功且报 schema=4",
-                  st == 200 and (d.get("db") or {}).get("schema") == 4,
+            check("C5 schema 3→4 迁移启动成功且报 schema=4+",
+                  st == 200 and (d.get("db") or {}).get("schema") >= 4,
                   "status=%d schema=%r" % (st, (d.get("db") or {}).get("schema")))
             bk = os.path.join(mi, "backups")
             files = sorted(os.listdir(bk)) if os.path.isdir(bk) else []

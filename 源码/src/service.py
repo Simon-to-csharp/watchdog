@@ -526,6 +526,25 @@ def _nearest_turn_start(events: list, admission_seq: int):
     return best
 
 
+def _evidence_is_settled(evidence: dict) -> bool:
+    """2.1.23 R-14：既有证据是否**合法配对**（可据此返回 complete）。
+
+    判据与 `dsh_read._valid_turn_pair` 同源：turn/turnStartSeq/turnEndSeq/admissionSeq
+    都必须是有效整数，且 `turnStartSeq < admissionSeq < turnEndSeq`。
+    旧版误配写入的证据（两端无 turn、end 早于 admission）在这里被判为「未settled」，
+    于是 observe 会重新走向上拉取与重新配对，而不是把错误终态当缓存返回。
+    """
+    if not isinstance(evidence, dict):
+        return False
+    turn = evidence.get("turn")
+    start_seq = evidence.get("turnStartSeq")
+    end_seq = evidence.get("turnEndSeq")
+    admission = evidence.get("admissionSeq")
+    if not all(isinstance(v, int) for v in (turn, start_seq, end_seq, admission)):
+        return False
+    return start_seq < admission < end_seq
+
+
 def observe(store, request: dict, deadline: float | None = None) -> dict:
     """读事件并把 rpcId 配到轮次，写 request_evidence。不触发重发。
 
@@ -541,7 +560,10 @@ def observe(store, request: dict, deadline: float | None = None) -> dict:
     if not prompt_id:
         return {"evidence": reqs.evidence_get(store, rid), "coverage": "unavailable"}
     ev_existing = reqs.evidence_get(store, rid)
-    if ev_existing and ev_existing.get("turnEndSeq") is not None:
+    # 2.1.23 R-14：只有「合法配对」的既有证据才允许直接返回 complete。
+    # 旧版本可能写过 turnEndSeq 但归属不清（R-11/R-12 的误配），必须按新规则重判，
+    # 不能让缓存提前返回把错误终态固化。
+    if ev_existing and _evidence_is_settled(ev_existing):
         return {"evidence": ev_existing, "coverage": "complete",
                 "reasonKind": (ev_existing.get("reason") or {}).get("kind")}
     gw = gateway(store, request["instance_id"])
@@ -634,15 +656,26 @@ def observe(store, request: dict, deadline: float | None = None) -> dict:
                     "scanBeforeSeq": new_before}
         seq = hits[0]["seq"]
         paired = dsh_read.pair_turn(page["events"], seq)
+        # 2.1.23 R-10/R-11/R-12/R-13：只有合法配对才写 turnEndSeq 与 reason。
+        # 归属不清（两端无 turn 号、end 早于 admission、turn/start 无轮次号）时
+        # 只保留 turnStartSeq 之类的部分证据，**不写 turnEndSeq / reason**，
+        # coverage 保持 partial、不落终态、不可 ACK。
+        if paired.get("pairing") == "paired" and paired.get("turnEndSeq") is not None:
+            ev = reqs.evidence_upsert(store, rid, seq, paired.get("turn"),
+                                      paired.get("turnStartSeq"), paired.get("turnEndSeq"),
+                                      paired.get("reason"),
+                                      paired.get("association") or "matched")
+            _save_observe_progress(store, rid, None, False)
+            return {"evidence": ev, "coverage": "complete",
+                    "reasonKind": paired.get("reasonKind"),
+                    "providerHint": dsh_read.provider_hint(paired.get("reason"))}
         ev = reqs.evidence_upsert(store, rid, seq, paired.get("turn"),
-                                  paired.get("turnStartSeq"), paired.get("turnEndSeq"),
-                                  paired.get("reason"),
-                                  paired.get("association") or "unconfirmed")
+                                  paired.get("turnStartSeq"), None, None,
+                                  "unconfirmed")
         _save_observe_progress(store, rid, None, False)
-        coverage = "complete" if paired.get("turnEndSeq") is not None else "partial"
-        return {"evidence": ev, "coverage": coverage,
-                "reasonKind": paired.get("reasonKind"),
-                "providerHint": dsh_read.provider_hint(paired.get("reason"))}
+        return {"evidence": ev, "coverage": "partial",
+                "reason": "轮次归属不清（%s），不落终态" % (paired.get("pairing") or "unknown"),
+                "pairing": paired.get("pairing")}
 
     # ---------- Phase A：已定位 admission，但缺 turn/start（轮次未知） ----------
     if not isinstance(obs.get("turn"), int) or obs.get("turnStartSeq") is None:
@@ -802,17 +835,30 @@ def model_catalog(store, instance_id: str | None = None) -> dict:
 
 
 def config_roles(store) -> dict:
-    return rolesx.shaped((store.config() or {}).get("roles"))
+    """GET /v2/config 用的**有效映射**（2.1.23 ROLE-5）。
+
+    缺 testing 键时在这里内存补默认；**不落库**、不改 revision（ROLE-3）。
+    刻意只读：本函数除了读库什么都不做。
+    """
+    raw = (store.config() or {}).get("roles") or {}
+    rolesx.log_diagnostics(raw, where="config.roles.get")
+    return rolesx.effective(raw)
 
 
 def patch_roles(store, raw, expected_revision: int, instance_id: str | None = None,
                 extra_changes: dict | None = None) -> dict:
     """PATCH 里的 roles：按键更新、原子提交、只 +1 revision。目录不可读则不落库。
 
-    extra_changes 把同一次 PATCH 里的其它字段一起提交，保证 revision 只加一。
+    - 合并基准取**持久化原始映射**，保证「缺键保留」而不是被有效映射的默认固化（ROLE-3/6）。
+    - 只提交 {thinking,coding} 的旧客户端保存**不会**清掉已设的 testing（ROLE-11），
+      因为 patch 里没出现的键一律沿用 current。
+    - extra_changes 把同一次 PATCH 里的其它字段一起提交，保证 revision 只加一（ROLE-9）。
     """
     patch = rolesx.parse_patch(raw)
     current = (store.config() or {}).get("roles") or {}
+    if not isinstance(current, dict):
+        current = {}
+    # ROLE-1 相关：缺 testing 键时 current 里没有它 → patch 里带 null 才是「显式清空」
     touched: list = []
     needs_catalog = any(value is not None for value in patch.values())
     proj = models.fetch(gateway(store, instance_id)) if needs_catalog else None
@@ -822,6 +868,7 @@ def patch_roles(store, raw, expected_revision: int, instance_id: str | None = No
     cfg = store.config_update(expected_revision, changes)
     logx.log("config.roles", "角色绑定已更新",
              roles={k: (v or None) for k, v in merged.items()},
+             touched=sorted(set(touched)),
              revision=cfg.get("revision"))
     return cfg
 

@@ -39,6 +39,8 @@ CAPABILITIES = {
     "cleanupOldVersions": True,  # cleanup 的 scopes 支持 oldVersions（旧版本目录）
     # 2.1.22 恢复链
     "notificationsPending": True,  # GET /v2/notifications/pending + POST .../ack
+    # 2.1.23 #3：第三角色 testing（与 thinking/coding 平级；缺键时按有效映射给默认，不落库）
+    "testingRole": True,
 }
 
 # 多实例尚未实现（2.0.7 单实例），显式写 False，避免调用方误判

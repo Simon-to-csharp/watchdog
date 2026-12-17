@@ -76,8 +76,8 @@ def _fmt_dur(ms: int) -> str:
     return "%d秒" % s
 
 
-ROLE_KEYS = ("thinking", "coding")
-ROLE_LABELS = {"thinking": "思考会话", "coding": "编码会话"}
+ROLE_KEYS = ("thinking", "coding", "testing")
+ROLE_LABELS = {"thinking": "思考会话", "coding": "编码会话", "testing": "测试"}
 EFFORT_DEFAULT_LABEL = "使用模型默认"
 NO_EFFORT_LABEL = "该模型无思考档位"
 
@@ -147,8 +147,14 @@ class Window:
         self._role_box = None
         self._prov_list: list[str] = []
         self._prov_labels: dict[str, str] = {}
-        self._model_labels: dict[str, dict[str, str]] = {"thinking": {}, "coding": {}}
-        self._effort_labels: dict[str, dict[str, str | None]] = {"thinking": {}, "coding": {}}
+        # 2.1.23 #3：三个角色（thinking/coding/testing）。字典按 ROLE_KEYS 生成，
+        # 以后再加角色只需改顶部常量，不会漏桶。
+        self._model_labels: dict[str, dict[str, str]] = {k: {} for k in ROLE_KEYS}
+        self._effort_labels: dict[str, dict[str, str | None]] = {k: {} for k in ROLE_KEYS}
+        # 2.1.23 UI-4：记住每个角色上次载入的选型，主保存只提交**实际变更**的角色，
+        # 避免「testing 默认选型不可用」把 thinking/coding 的保存一起阻塞。
+        # （C-O1：不再维护 _role_persisted —— 从有效映射里推不出「库里有没有该键」）
+        self._role_saved: dict[str, dict | None] = {k: None for k in ROLE_KEYS}
 
         root.title(self.app_title)
         root.geometry("620x900")
@@ -336,6 +342,11 @@ class Window:
         rel = ttk.Button(brow, text="重新载入", width=10, command=self.do_reload_roles)
         rel.pack(side="left", padx=(6, 0))
         self.w["roles_reload"] = rel
+        # 2.1.23 UI-5：把「测试」的当前默认显式写盘（缺键时它只在内存里，重启后仍会补默认，
+        # 但不会出现在 roles_json；点这个按钮就真正落盘，之后 `testing:null` 才等于清空）。
+        sd = ttk.Button(brow, text="保存测试默认", width=12, command=self.do_save_testing_default)
+        sd.pack(side="left", padx=(6, 0))
+        self.w["roles_save_default"] = sd
 
         dh = tk.Label(box, text="派活建会话会覆盖 DSH 当前默认模型（DSH 侧一起改）", font=FONT_SM,
                       fg="#b06000", anchor="w", justify="left")
@@ -567,6 +578,18 @@ class Window:
         for role in ROLE_KEYS:
             self.w["role_provider_%s" % role].configure(values=self._prov_list)
             self._fill_role(role, roles_cfg.get(role))
+            # UI-4/UI-5：记住「上次载入的选型」与「库里是否真的存了这个键」。
+            # 只记住「上次载入的选型」，用于判断用户有没有改动（主保存按钮据此提交）。
+            # C-O1：这里**不再**推导「库里有没有这个键」——`roles_cfg` 来自 GET 的**有效映射**，
+            # testing 缺键时默认值也会出现在这里，所以按「非空」推「已落盘」永远推不准。
+            # 「显式保存当前默认」改由独立的「保存测试默认」按钮承担（do_save_testing_default）。
+            sel = roles_cfg.get(role)
+            self._role_saved[role] = (
+                {"provider": sel.get("provider"), "model": sel.get("model"),
+                 **({"reasoningEffort": sel["reasoningEffort"]}
+                    if sel.get("reasoningEffort") else {})}
+                if isinstance(sel, dict) and sel.get("provider") and sel.get("model")
+                else None)
         self._render_role_summary(roles_cfg)
         self._set_roles_enabled(self._cat_ok)
 
@@ -657,6 +680,14 @@ class Window:
         threading.Thread(target=work, name="ui-roles", daemon=True).start()
 
     def do_save_roles(self) -> None:
+        """2.1.23 UI-4：主保存——**只提交用户实际改动过的角色**。
+
+        C-O1 修正：不再尝试用 `_role_persisted` 判断「库里有没有该键」（那件事从 GET 的
+        有效映射里推不出来）。主保存只按 `cur != prev` 提交；「把 testing 的内存默认真正写盘」
+        由独立的「保存测试默认」按钮负责（`do_save_testing_default`，即 UI-5）。
+
+        这样即使 testing 的默认选型在目录里不可用，也不会拖住 thinking/coding 的保存。
+        """
         if not self._cat_ok:
             self.w["roles_hint"].configure(text="未连 DSH：先粘 token 连上，再保存角色", fg="#b00020")
             return
@@ -666,13 +697,20 @@ class Window:
         roles = {}
         try:
             for role in ROLE_KEYS:
-                roles[role] = self._current_selection(role)
+                cur = self._current_selection(role)
+                prev = self._role_saved.get(role)
+                if cur != prev:
+                    roles[role] = cur
         except ValueError as exc:
             self.w["roles_hint"].configure(text=str(exc), fg="#b00020")
             return
+        if not roles:
+            self.w["roles_hint"].configure(text="没有变更，无需保存", fg="#333")
+            return
         body = {"revision": self._cfg_revision, "roles": roles}
         self.w["roles_save"].configure(state="disabled")
-        self.w["roles_hint"].configure(text="正在保存…", fg="#333")
+        self.w["roles_hint"].configure(
+            text="正在保存（%s）…" % "、".join(ROLE_LABELS.get(k, k) for k in roles), fg="#333")
 
         def work():
             cfg = None
@@ -680,7 +718,9 @@ class Window:
             message = ("角色已保存", "#0a6b2f")
             try:
                 cfg = self.api.config_patch(body)
-                message = ("角色已保存（revision %s）" % cfg.get("revision"), "#0a6b2f")
+                message = ("角色已保存（revision %s；本次提交 %s）"
+                           % (cfg.get("revision"),
+                              "、".join(ROLE_LABELS.get(k, k) for k in roles)), "#0a6b2f")
             except UiApiError as exc:
                 err = exc
                 if exc.code == "CONFIG_CONFLICT":
@@ -699,6 +739,61 @@ class Window:
             self.root.after(0, done)
 
         threading.Thread(target=work, name="ui-rolessave", daemon=True).start()
+
+    def do_save_testing_default(self) -> None:
+        """2.1.23 UI-5：把「测试」角色的当前选型**显式落盘**。
+
+        为什么单列一个按钮：testing 缺键时服务端在内存补默认（不落库），所以界面上看到的
+        「magpie / workbuddy-ai/hy4flash-free」其实不在 roles_json 里。点这个按钮才真正写盘。
+        写盘之后再 `testing:null` 才是「用户显式清空」，重启不会被补回默认。
+        """
+        if not self._cat_ok:
+            self.w["roles_hint"].configure(text="未连 DSH：先粘 token 连上，再保存", fg="#b00020")
+            return
+        if self._cfg_revision is None:
+            self.w["roles_hint"].configure(text="还没拿到配置 revision，先点「重新载入」", fg="#b06000")
+            return
+        try:
+            sel = self._current_selection("testing")
+        except ValueError as exc:
+            self.w["roles_hint"].configure(text=str(exc), fg="#b00020")
+            return
+        if not sel:
+            self.w["roles_hint"].configure(
+                text="「测试」当前没有选型可保存：请先在展开区选供应商与模型", fg="#b06000")
+            return
+        body = {"revision": self._cfg_revision, "roles": {"testing": sel}}
+        self.w["roles_save_default"].configure(state="disabled")
+        self.w["roles_hint"].configure(text="正在把「测试」当前选型写入配置…", fg="#333")
+
+        def work():
+            cfg = None
+            err = None
+            message = ("「测试」默认已写入配置", "#0a6b2f")
+            try:
+                cfg = self.api.config_patch(body)
+                message = ("「测试」默认已写入（revision %s；%s / %s）"
+                           % (cfg.get("revision"), sel.get("provider"), sel.get("model")),
+                           "#0a6b2f")
+            except UiApiError as exc:
+                err = exc
+                if exc.code == "CONFIG_CONFLICT":
+                    message = ("配置已被别处改动，正在重新载入最新（%s）" % exc.message, "#b06000")
+                else:
+                    message = ("保存失败：%s — %s" % (exc.code, exc.message), "#b00020")
+
+            def done():
+                self.w["roles_save_default"].configure(
+                    state="normal" if self._cat_ok else "disabled")
+                self.w["roles_hint"].configure(text=message[0], fg=message[1])
+                if cfg is not None:
+                    self._apply_roles(cfg, self._catalog or {}, quiet=True)
+                elif err is not None and err.code == "CONFIG_CONFLICT":
+                    self.do_reload_roles()
+
+            self.root.after(0, done)
+
+        threading.Thread(target=work, name="ui-roles-savedefault", daemon=True).start()
 
     # ---------- 托盘 ----------
 
@@ -1506,6 +1601,9 @@ REQUIRED_WIDGETS = ("_canvas", "title", "conn_label", "conn_entry", "conn_btn", 
                     "role_sum_thinking", "role_sum_coding", "roles_toggle", "roles_hint",
                     "role_provider_thinking", "role_model_thinking", "role_effort_thinking",
                     "role_provider_coding", "role_model_coding", "role_effort_coding",
+                    # 2.1.23 #3：第三角色「测试」
+                    "role_sum_testing", "roles_save_default",
+                    "role_provider_testing", "role_model_testing", "role_effort_testing",
                     "roles_save", "roles_reload", "roles_default_hint")
 
 

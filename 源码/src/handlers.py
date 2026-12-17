@@ -123,13 +123,19 @@ def _dsh_web_url(store) -> str | None:
 
 
 def _config_public(cfg, store=None):
-    """GET/PATCH /v2/config 的统一回包：默认设置 + 角色绑定（roles 恒为 thinking/coding 两键）。
+    """GET/PATCH /v2/config 的统一回包：默认设置 + 角色绑定。
+
+    2.1.23 #3：roles 现在是三个键（thinking/coding/testing）。这里返回**有效映射**——
+    缺 testing 键时补用户指定的默认选型（内存补，不落库、不改 revision，ROLE-1/3/5）。
+    与建会话冻结（store.intent_create 用 rolesx.effective）共用同一份规则。
 
     2.0.9 / WDS-05：DSH 网页地址的 canonical 字段是 dsh.webUrl；
     旧字段 relay.baseUrl 保留一版（含义同样是 DSH 网页地址），供旧客户端回读。
     """
     out = {k: cfg[k] for k in CONFIG_KEYS if k in cfg}
-    out["roles"] = rolesx.shaped(out.get("roles"))
+    raw_roles = out.get("roles")
+    rolesx.log_diagnostics(raw_roles, where="config.roles.get")
+    out["roles"] = rolesx.effective(raw_roles)
     if store is not None:
         web = _dsh_web_url(store)
         out["dsh"] = {"webUrl": web}
@@ -463,16 +469,33 @@ def h_session_usage(ctx, params, query, body):
         sid = _need_str(sid_raw, "dshSessionId")
         instance_id = _instance_arg(store, instance_arg)
         service.instance_of(store, instance_id)
+        observation = None
         if do_observe:
-            usagex.observe_upstream(store, instance_id, sid)
+            # D-4：observe=1 时把**本次**观测结果原样带出，别丢掉再只读缓存——
+            # 否则裁剪/断页/离线时调用方在 HTTP 里只看到上次快照的 complete，
+            # 无法判断「当次到底成没成」。
+            obs = usagex.observe_upstream(store, instance_id, sid)
+            observation = {
+                "coverage": (obs or {}).get("coverage") or "unavailable",
+                "reason": (obs or {}).get("reason") or "unknown",
+                "committed": bool((obs or {}).get("committed")),
+            }
+            for k_src, k_dst in (("pages", "pages"), ("generation", "generation"),
+                                 ("batchEventCount", "batchEventCount"),
+                                 ("nextBeforeSeq", "nextBeforeSeq")):
+                if (obs or {}).get(k_src) is not None:
+                    observation[k_dst] = obs[k_src]
+            # 有有效页才算「本次看到过上游」；失败时**不伪造** lastObservedAt
         row = store.usage_get(instance_id, sid)
         usage_obj = usagex.public(row)
         if row is None:
             # 尚未观测过的会话：结构化给全 0 + coverage=unavailable，不给编造的计数
             usage_obj = dict(usagex.public(None), instanceId=instance_id,
                              dshSessionId=sid, lastObservedAt=None)
-        return 200, {"observedAt": observed_at, "items": [usage_obj],
-                     "usage": usage_obj}
+        out = {"observedAt": observed_at, "items": [usage_obj], "usage": usage_obj}
+        if observation is not None:
+            out["usageObservation"] = observation
+        return 200, out
 
     items = [usagex.public(r) for r in store.usage_all()]
     return 200, {"observedAt": observed_at, "items": items,

@@ -341,9 +341,17 @@ def _evidence_dict(row) -> dict | None:
 
 
 def _evidence_rank(evidence: dict | None) -> int:
-    """证据强度：终态原因 > 有 turnEnd > 部分证据 > 空弱证据。"""
+    """证据强度：终态原因 > 有 turnEnd > 部分证据 > 空弱证据。
+
+    2.1.23 R-14：**归属不合法的证据一律按最弱算**（rank 0）。
+    旧版本可能因两端 `turn` 均为 None、或 `turn/end` 早于 admission 而误写
+    `turn_end_seq` + `reason`（rank 3），那种证据会把后续正确的 partial 结果挡在外面，
+    等于把错误终态永久固化。这里让非法配对失去强度，允许被重判结果覆盖。
+    """
     if not evidence:
         return -1
+    if not _evidence_pairing_valid(evidence):
+        return 0  # 非法配对：不算强证据，可被覆盖
     reason = evidence.get("reason")
     kind = reason.get("kind") if isinstance(reason, dict) else None
     if evidence.get("turnEndSeq") is not None and kind in ("completed", "error", "aborted"):
@@ -355,10 +363,30 @@ def _evidence_rank(evidence: dict | None) -> int:
     return 0
 
 
+def _evidence_pairing_valid(evidence: dict | None) -> bool:
+    """2.1.23 R-10/R-11/R-12：证据里的轮次是否满足 `start < admission < end` 且为整数。"""
+    if not isinstance(evidence, dict):
+        return False
+    turn = evidence.get("turn")
+    start_seq = evidence.get("turnStartSeq")
+    end_seq = evidence.get("turnEndSeq")
+    admission = evidence.get("admissionSeq")
+    if end_seq is None:
+        # 还没有 end 的证据不受这条约束（partial 证据本就不该被这条否掉）
+        return True
+    if not all(isinstance(v, int) for v in (turn, start_seq, end_seq, admission)):
+        return False
+    return start_seq < admission < end_seq
+
+
 def _sync_outcome_tx(store: st.Store, c, request_id: str):
     """在调用方事务内重读 request/evidence/ACK 并同步 outcome。
 
     终态一旦落定不可回退/翻案；已确认的通知不改写。返回 (row, changed_outcome)。
+
+    2.1.23 R-14 的最小放宽：**只有**「已确认（acked）一律冻结」这一条绝对；
+    若现有终态是**基于非法配对证据**误落的（两端无 turn / end 早于 admission），
+    允许按新证据重判一次。已确认的历史通知仍然不动（R-16：不批量改写历史 ACK）。
     """
     row = c.execute("SELECT * FROM request WHERE request_id=?", (request_id,)).fetchone()
     if row is None:
@@ -367,19 +395,23 @@ def _sync_outcome_tx(store: st.Store, c, request_id: str):
         "SELECT * FROM request_evidence WHERE request_id=?", (request_id,)).fetchone())
     cur = _outcome_of(dict(row))
     acked = _acked_at_conn(c, request_id)
-    if cur in (OUTCOME_COMPLETED, OUTCOME_FAILED):
-        if cur == OUTCOME_FAILED:
-            code, message = failure_of_evidence(ev)
-            if code or message:
-                c.execute(
-                    "UPDATE request SET upstream_error=COALESCE(upstream_error,?),"
-                    "failure_code=COALESCE(failure_code,?),updated_at=? WHERE request_id=?",
-                    (message, code, st.now_ms(), request_id))
-        new_row = dict(c.execute("SELECT * FROM request WHERE request_id=?",
-                                 (request_id,)).fetchone())
-        return new_row, None
     if acked is not None:
+        # 已确认：outcome / 证据 / ackedAt 全部冻结（不改写历史 ACK）
         return dict(row), None
+    if cur in (OUTCOME_COMPLETED, OUTCOME_FAILED):
+        if _evidence_pairing_valid(ev):
+            if cur == OUTCOME_FAILED:
+                code, message = failure_of_evidence(ev)
+                if code or message:
+                    c.execute(
+                        "UPDATE request SET upstream_error=COALESCE(upstream_error,?),"
+                        "failure_code=COALESCE(failure_code,?),updated_at=? "
+                        "WHERE request_id=?",
+                        (message, code, st.now_ms(), request_id))
+            new_row = dict(c.execute("SELECT * FROM request WHERE request_id=?",
+                                     (request_id,)).fetchone())
+            return new_row, None
+        # 非法配对落下的终态：允许翻案，继续往下重新判定
     target = outcome_of_state(row["send_state"], ev)
     if target == cur:
         return dict(row), None
@@ -392,6 +424,10 @@ def _sync_outcome_tx(store: st.Store, c, request_id: str):
             "failure_code=COALESCE(failure_code,?) WHERE request_id=?",
             (target, ts, ts, message, code, request_id))
     elif target == OUTCOME_COMPLETED:
+        c.execute("UPDATE request SET outcome=?,updated_at=? WHERE request_id=?",
+                  (target, ts, request_id))
+    else:
+        # 翻案回 pending：清掉误落的时间戳痕迹（failed_at 只在 failed 有意义）
         c.execute("UPDATE request SET outcome=?,updated_at=? WHERE request_id=?",
                   (target, ts, request_id))
     new_row = dict(c.execute("SELECT * FROM request WHERE request_id=?",
@@ -435,7 +471,10 @@ def evidence_upsert(store: st.Store, request_id: str, admission_seq: int | None,
     """证据与 outcome 在同一受保护事务内更新；弱/迟到证据不覆盖终态与已确认快照。"""
     ts = st.now_ms()
     reason_json = json.dumps(reason, ensure_ascii=False) if reason is not None else None
-    new_ev = {"turnEndSeq": turn_end_seq, "turnStartSeq": turn_start_seq, "reason": reason}
+    # 2.1.23 R-14：rank 判定需要 turn 与 admissionSeq 才能核 `start < admission < end`，
+    # 只带 turnEndSeq 的 new_ev 会被判成「非法配对」而挡住合法写入（B 阶段踩过）。
+    new_ev = {"turn": turn, "admissionSeq": admission_seq,
+              "turnEndSeq": turn_end_seq, "turnStartSeq": turn_start_seq, "reason": reason}
     with store.tx() as c:
         req = c.execute("SELECT * FROM request WHERE request_id=?", (request_id,)).fetchone()
         existing = _evidence_dict(c.execute(

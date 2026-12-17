@@ -56,7 +56,45 @@ def _env_int(name: str, default: int) -> int:
 
 MAX_ROUNDS = _env_int("DSH_DISPATCH_MAX_ROUNDS", 24)
 ROUND_SEC = _env_int("DSH_DISPATCH_ROUND_SEC", 300)
-FLAGS_WITH_VALUE = ("--port", "--session", "--ack")
+FLAGS_WITH_VALUE = ("--port", "--session", "--ack", "--close", "--reason", "--instance")
+
+
+def writable_problem(home: str | None = None) -> str:
+    """2.1.23 V3 前置：检查台账目录是否可写；不可写返回**可读原因**，可写返回空串。
+
+    为什么要在发送前查：派活是「登记 → 发送 → 跟踪」，登记写不进去就会出现
+    「上游已经收到、本地却没有账」的半条状态，事后无法对账（这正是 V3 要防的）。
+    所以**先验证可写，再决定要不要发**；不可写就退出 2、零投递、不留半条账。
+    """
+    target = home or BASE
+    try:
+        os.makedirs(target, exist_ok=True)
+    except OSError as exc:
+        return ("台账目录无法创建：%s（%s）。"
+                "请用环境变量 DSH_DISPATCH_HOME 指定一个可写目录后重试。"
+                % (target, exc.strerror or exc))
+    probe = os.path.join(target, ".write-probe-%d" % os.getpid())
+    try:
+        with open(probe, "w", encoding="utf-8") as fh:
+            fh.write("ok")
+        os.remove(probe)
+    except OSError as exc:
+        return ("台账目录不可写：%s（%s）。"
+                "请用环境变量 DSH_DISPATCH_HOME 指定一个可写目录后重试。"
+                % (target, exc.strerror or exc))
+    # 结果子目录也要能建（--wait 落结果文件要用）
+    results = os.path.join(target, ".results")
+    try:
+        os.makedirs(results, exist_ok=True)
+        probe2 = os.path.join(results, ".write-probe-%d" % os.getpid())
+        with open(probe2, "w", encoding="utf-8") as fh:
+            fh.write("ok")
+        os.remove(probe2)
+    except OSError as exc:
+        return ("结果目录不可写：%s（%s）。"
+                "请用环境变量 DSH_DISPATCH_HOME 指定一个可写目录后重试。"
+                % (results, exc.strerror or exc))
+    return ""
 
 _PROC_LOCK = threading.RLock()
 _TLS = threading.local()
@@ -222,6 +260,8 @@ def _new_entry(r: dict, wb_override: str = "") -> dict:
             "instanceId": r.get("instanceId") or "", "idemKey": _idem_of(r),
             "requestId": r.get("requestId") or "", "label": r.get("label") or "",
             "state": r.get("state") or "", "at": r.get("at") or "",
+            "closeKind": r.get("closeKind"), "unknownStopped": r.get("unknownStopped"),
+            "prevState": r.get("prevState"),
             "_unknownOwner": not bool(wb)}
 
 
@@ -262,6 +302,10 @@ def _merge_into(ent: dict, r: dict, stale: bool = False) -> None:
         if cur in TERMINAL and new_state not in TERMINAL:
             return
         ent["state"] = new_state
+    # 2.1.23 OBS-1：结案记录要带上结案属性，否则视图与统计拿不到「结果未知」分类
+    for key in ("closeKind", "unknownStopped", "prevState", "reason"):
+        if r.get(key) is not None and (not stale or ent.get(key) is None):
+            ent[key] = r[key]
 
 
 def _adopted_owner_map(records: list) -> tuple:
@@ -624,9 +668,15 @@ def do_check(port, session) -> int:
         problem += 1
 
     seen = set()
+    unknown_stopped = 0   # 2.1.23 DISP-6：已结案但「结果未知」的历史数，只显示不阻塞
     for e in mine:
         rid = e.get("requestId") or ""
         state = e.get("state") or ""
+        # 2.1.23 DISP-6：已本地结案（closed）不再算异常；历史「结果未知」单独计数展示。
+        if state == "closed":
+            if e.get("closeKind") == "unknown_stopped" or e.get("unknownStopped"):
+                unknown_stopped += 1
+            continue
         if not rid:
             if state == "rejected":
                 print("[异常] 发送被拒绝且无 requestId：label=%s idem=%s"
@@ -685,7 +735,9 @@ def do_check(port, session) -> int:
     if pend is not None:
         tracking = max(tracking, pend["inflightCount"])
 
-    print("---\n待确认 %d，跟踪中 %d，异常/待核实 %d" % (pending_ack, tracking, problem))
+    print("---\n待确认 %d，跟踪中 %d，异常/待核实 %d%s"
+          % (pending_ack, tracking, problem,
+             ("，历史结果未知（已结案）%d" % unknown_stopped) if unknown_stopped else ""))
     _view()
     if problem:
         return 2
@@ -755,12 +807,25 @@ def do_resume(port, session) -> int:
         pend = None
         problem += 1
     notif = {}
+    coverage = ""
     if pend:
         for item in pend["items"]:
             if item.get("requestId"):
                 notif[item["requestId"]] = item
-
-    # 合并服务端待收终态：原子补结果、更新账；不自动 ACK。
+        coverage = str((pend.get("last") or {}).get("observationCoverage") or "")
+    # 2.1.23 DISP-12：`--resume` 与 `--check` 对「无法核实」必须同口径。
+    # 服务端明确说这批在途项没核实成（coverage=unavailable）时不能只报跟踪中，
+    # 那等于把「没查到」当成「还在跑」。这一档优先于在途 3（DISP-11：2 > 3 > 0）。
+    if pend is not None and coverage == "unavailable" and pend["inflightCount"] > 0:
+        print("[无法核实] 服务端在途 %d 项本次观测覆盖度=unavailable"
+              "（上游不可达或全部观测失败），不冒充仍在跟踪"
+              % pend["inflightCount"])
+        problem += 1
+    elif pend is not None and coverage == "partial" and pend["inflightCount"] > 0:
+        # 2.1.23 DISP-13：正常 partial（有进度）仍算跟踪中=3，但要把原因说清楚，
+        # 不能只给一个「跟踪中」让人以为一切正常。
+        print("[进度未齐] 覆盖度=partial（本批未观测完或证据缺页），"
+              "在途 %d 项仍按跟踪中处理" % pend["inflightCount"])
     for rid, item in notif.items():
         ent = _find_entry_for_item(mine, item)
         state = item.get("outcome") or "completed"
@@ -853,6 +918,97 @@ def do_resume(port, session) -> int:
     return 0
 
 
+def do_close(port, session, attempt_id, reason, instance="") -> int:
+    """2.1.23 OBS-1 / DISP-1~10：本地结案。
+
+    只作用于**本地台账**：不发上游、不 ACK、不标成功、不自动重发。
+    精确定位 = WB 身份 + 实例(可选) + 端口 + 尝试标识（幂等键）全匹配；任一不符不结案。
+    追加一条 `closed` 记录，不删旧账；重复结案幂等（已结案则不再追加）。
+    """
+    aid = (attempt_id or "").strip()
+    why = (reason or "").strip()
+    inst = (instance or "").strip()
+    if not aid:
+        print("参数错误：--close 需要 <尝试标识>（幂等键，也就是派活时的 clientMessageId）")
+        return 2
+    if not why:
+        print("参数错误：--close 需要 --reason <原因>（结案要可审计，不能空口结案）")
+        return 2
+
+    entries = _merged_entries()
+    # 精确定位：身份 + 端口 + 尝试标识（+ 实例，若指定）
+    cands = []
+    for e in entries:
+        if e.get("wb") != session:
+            continue
+        if (e.get("idemKey") or "") != aid:
+            continue
+        if e.get("port") is not None and int(e["port"]) != int(port):
+            continue
+        if inst and (e.get("instanceId") or "") and (e.get("instanceId") or "") != inst:
+            continue
+        cands.append(e)
+
+    if not cands:
+        print("[拒绝结案] 身份=%s 端口=%d%s 找不到尝试标识=%s 的本地记录"
+              % (session, port, (" 实例=%s" % inst) if inst else "", aid))
+        print("  提示：结案只对本身份本端口的本地账生效；跨身份/跨端口不会误结案。")
+        return 2
+    if len(cands) > 1:
+        print("[拒绝结案] 尝试标识=%s 命中 %d 条本地记录，无法唯一定位（需补 --instance 精确匹配）"
+              % (aid, len(cands)))
+        for e in cands[:5]:
+            print("    instance=%s requestId=%s state=%s"
+                  % (e.get("instanceId") or "-", e.get("requestId") or "-", e.get("state") or "-"))
+        return 2
+
+    ent = cands[0]
+    prev_state = ent.get("state") or ""
+    rid = ent.get("requestId") or ""
+    # 已经结案过 → 幂等，不再追加（DISP-8）
+    if prev_state == "closed":
+        print("[幂等] 尝试标识=%s 早已结案，不重复写入" % aid)
+        print("  原状态：%s  结案时间：%s"
+              % (ent.get("prevState") or "-", ent.get("at") or "-"))
+        return 0
+
+    # 已有 requestId：结案只做标注，恢复与 ACK 仍走正常路径（DISP-4 第一路）
+    unknown_marked = False
+    if not rid:
+        # 无 requestId：先按幂等键核对服务端；查不到 ≠ 未送达（DISP-4 第二路）
+        try:
+            found_rid, item, why2 = _reconcile(port, session, ent)
+        except Exception as exc:  # noqa: BLE001
+            print("[异常] 结案前核对服务端失败：%s" % _err_text(exc))
+            print("  本次不结案（无法确认是否已送达）")
+            return 2
+        if found_rid:
+            _persist_reconcile(session, port, ent, item)
+            rid = found_rid
+            print("[核对命中] 服务端已有该幂等键的请求：requestId=%s（结案只作标注）" % rid)
+        else:
+            # 查不到：记「结果未知、停止本地追查」到独立计数
+            unknown_marked = True
+            print("[结果未知] 服务端查不到该幂等键（%s）——**查不到不代表未送达**，"
+                  "按「停止本地追查」记录" % (why2 or "").strip())
+
+    _append({"at": _now(), "state": "closed", "wb": session, "port": port,
+             "instanceId": ent.get("instanceId") or inst, "session": ent.get("session") or "",
+             "idemKey": aid, "requestId": rid, "label": ent.get("label") or "",
+             "prevState": prev_state, "reason": why,
+             "closeKind": ("has_request_id" if rid else "unknown_stopped"),
+             "unknownStopped": bool(unknown_marked)})
+    print("已结案：尝试标识=%s 原状态=%s → closed" % (aid, prev_state or "-"))
+    print("  原因：%s" % why)
+    print("  requestId：%s" % (rid or "（无，已记「结果未知、停止本地追查」）"))
+    if rid:
+        print("  该请求仍走正常恢复与 ACK：`--check` 会列它，读到结果后再 `--ack`。")
+    else:
+        print("  注意：不标成功、不自动重发；若日后服务端出现同幂等键请求，仍会按服务端恢复显示。")
+    _view()
+    return 0
+
+
 def do_ack(port, session, request_id) -> int:
     rid = (request_id or "").strip()
     if not rid:
@@ -905,10 +1061,21 @@ def _usage():
     print("  python dispatch.py --check  [--port 7790] [--session wb-live]")
     print("  python dispatch.py --resume [--port 7790] [--session wb-live]")
     print("  python dispatch.py --ack <requestId> [--port 7790] [--session wb-live]")
-    print("退出码: --wait 0完成/1失败/2参数或记录问题/3仍unknown；")
-    print("        --check 2异常或无法核实 > 1有终态待确认 > 3仅跟踪中 > 0全清；")
-    print("        --resume 0已合并或已终态/3跟踪中/2异常或待核实；--ack 0成功/1失败/2参数。")
-    print("说明: 台账与结果文件在本脚本同级的 _tools\\ 目录；任何命令都不会自动 ACK。")
+    print("  python dispatch.py --close <尝试标识> --reason <原因> [--instance <实例>]"
+          " [--port 7790] [--session wb-live]")
+    print("退出码:")
+    print("  --wait   : 0 完成 / 1 失败 / 2 参数或记录问题 / 3 轮次耗尽仍 unknown")
+    print("  --check  : 2 异常或无法核实 > 1 有终态待确认 > 3 仅跟踪中 > 0 全清")
+    print("  --resume : 2 异常或无法核实 > 3 仍有在途 > 0 无异常无在途（补回结果后）")
+    print("  --ack    : 0 成功 / 1 接口失败 / 2 参数错误")
+    print("  --close  : 0 结案成功（或早已结案，幂等）/ 2 定位失败或无法确认")
+    print("说明:")
+    print("  · 台账与结果文件在本脚本同级的 _tools\\ 目录。")
+    print("  · 默认目录不可写时，派活在**发送前**退出 2（不会留下半条账、不会发出请求）；")
+    print("    此时用环境变量 DSH_DISPATCH_HOME 指一个可写目录即可，例如：")
+    print("      set DSH_DISPATCH_HOME=D:\\某个可写目录")
+    print("  · 任何命令都不会自动 ACK；只有显式 --ack <requestId> 才确认。")
+    print("  · --close 只改本地台账（不发上游、不 ACK、不标成功、不自动重发）。")
 
 
 def _send_meta_from_response(d):
@@ -944,6 +1111,14 @@ def _send_and_wait(port, session) -> int:
     idem = payload.get("clientMessageId") or ("auto-%d" % int(time.time() * 1000))
     sid = payload.get("dshSessionId") or ""
     inst = payload.get("instanceId") or ""
+
+    # 0) 2.1.23 V3 前置：台账目录必须可写。写不进去就**在发送前**退出 2，
+    #    绝不出现「上游已收、本地没账」的半条状态（零投递）。
+    why_unwritable = writable_problem()
+    if why_unwritable:
+        print("拒绝派活（未发送）：" + why_unwritable)
+        print("本次没有发出任何请求，也没有写入任何台账记录。")
+        return 2
 
     # 1) 先登记意图（带派活身份、实例、端口、目标会话、幂等键）
     _append({"at": _now(), "state": "intent", "wb": session, "port": port,
@@ -1040,6 +1215,9 @@ def main() -> int:
         print("参数错误：--session 不能为空")
         return 2
 
+    if "--close" in sys.argv:
+        return do_close(port, session, _opt("--close", ""), _opt("--reason", ""),
+                        _opt("--instance", ""))
     if "--ack" in sys.argv:
         return do_ack(port, session, _opt("--ack", ""))
     if "--check" in sys.argv:

@@ -33,8 +33,36 @@ class _State:
         self.events = {}            # sid -> [record dict]
         self.accepted = []          # 收到的 session/prompt 请求
         self.calls = []             # 所有方法名，便于断言
+        self.event_calls = []       # session/events 的 beforeSeq 调用记录（长历史恢复断言）
         self.fail_next = False      # 下一次 prompt 落一条 reason.kind=error（模拟 402 余额不足）
+        self.hold_prompts = False   # True 时只受理 prompt，不自动写事件（恢复链在途测试）
+        self.delay_sec = 0.0        # >0 时 session/state、session/events 延迟返回（观测时限测试）
+        self.page_limit = 0         # >0 时 session/events 每页最多返回这么多条（长历史恢复测试）
+        # 2.1.23 #14：故障注入（默认全 0 = 旧行为完全不变）
+        self.events_fail_times = 0            # 前 N 次 events 调用抛错
+        self.events_empty_anomaly_times = 0   # 前 N 次返回 hasMore=true 但空页
+        self.events_drop_seq_times = 0        # 前 N 次把**整页**记录的 seq 抹掉
+        # 2.1.23 D-1：前 N 次把**页内一条**记录的 seq 抹掉（混合页：既有正常事件又有一条缺 seq）
+        self.page_missing_seq_times = 0
+        self.missing_seq_victim = {}          # sid -> 被抹掉 seq 的那条事件（供「修复」用）
+        # 2.1.23 D-B2：模拟上游**裁剪历史**——只保留 seq > trim_keep_after 的事件
+        # （cursor 不变，所以上层仍以为有那么多历史）。0/None = 不裁剪。
+        self.trim_keep_after = None
+        # 2.1.23 D-B4/D-B5：模拟「上游会话被截断」——只保留 seq <= truncate_to 的事件，
+        # 并把 session cursor **同步降到 truncate_to**（与真实上游截断会话一致：cursor 会掉）。
+        self.truncate_to = None
         self.cursor = 0
+
+    def truncate(self, sid: str, keep_to: int) -> None:
+        """2.1.23 D-B4/D-B5：把会话截断到 seq <= keep_to，并把 cursor 同步降下来。
+
+        真实上游裁剪/替换会话时就是这样：事件变少，且 session/state 的 cursor 掉到新末 seq。
+        不把 cursor 一起降的话，就成了「裁剪但 cursor 不变」（那是 trim_keep_after 的语义）。
+        """
+        self.events[sid] = [r for r in (self.events.get(sid) or [])
+                            if r["event"]["seq"] <= keep_to]
+        self.sessions.setdefault(sid, {"cursor": 0, "title": "假会话"})
+        self.sessions[sid]["cursor"] = keep_to
 
     def ensure(self, sid: str) -> dict:
         if sid not in self.sessions:
@@ -75,13 +103,17 @@ class FakeDsh:
 
             def _json(self, status, payload, extra_headers=None):
                 body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                for k, v in (extra_headers or {}).items():
-                    self.send_header(k, v)
-                self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    for k, v in (extra_headers or {}).items():
+                        self.send_header(k, v)
+                    self.end_headers()
+                    self.wfile.write(body)
+                except OSError:
+                    # 客户端已超时断开（恢复链预算测试会主动掐断慢请求）
+                    return
 
             def do_GET(self):
                 path = urlparse(self.path).path
@@ -117,6 +149,8 @@ class FakeDsh:
                                         "result": {"ok": True, "value": value}})
 
             def _dispatch(self, method, args):
+                if st.delay_sec and method in ("session/state", "session/events"):
+                    time.sleep(st.delay_sec)
                 req = args.get("request") or {}
                 if method == "session/list":
                     return {"items": [{"id": sid, "title": v["title"]}
@@ -128,8 +162,26 @@ class FakeDsh:
                             "queue": [], "pendingInput": []}
                 if method == "session/events":
                     sid = (req.get("address") or {}).get("sessionId")
+                    st.event_calls.append({"sessionId": sid,
+                                           "beforeSeq": req.get("beforeSeq"),
+                                           "throughSeq": req.get("throughSeq")})
                     st.ensure(sid)
+                    # 2.1.23 #14：可注入的故障（不传就是完全旧行为）
+                    #   events_fail_times: 前 N 次 events 调用抛错（断页/超时）
+                    #   events_empty_anomaly_times: 前 N 次返回 hasMore=true 但 records=[]
+                    #   events_drop_seq_times: 前 N 次把记录的 seq 抹掉（模拟缺必要序号）
+                    if st.events_fail_times > 0:
+                        st.events_fail_times -= 1
+                        raise RuntimeError("injected session/events failure")
+                    if st.events_empty_anomaly_times > 0:
+                        st.events_empty_anomaly_times -= 1
+                        return {"records": [], "hasMore": True,
+                                "cursor": st.sessions[sid]["cursor"]}
                     records = list(st.events.get(sid) or [])
+                    # 2.1.23 D-B2：模拟上游裁剪（历史被删，但 cursor/序号不倒退）
+                    if st.trim_keep_after is not None:
+                        records = [r for r in records
+                                   if r["event"]["seq"] > int(st.trim_keep_after)]
                     through = req.get("throughSeq")
                     if isinstance(through, int):
                         records = [r for r in records if r["event"]["seq"] <= through]
@@ -145,6 +197,33 @@ class FakeDsh:
                         if len(records) > max_messages * 3:
                             records = records[-max_messages * 3:]
                             has_more = True
+                    if st.page_limit and len(records) > st.page_limit:
+                        records = records[-st.page_limit:]
+                        has_more = True
+                    if st.events_drop_seq_times > 0:
+                        st.events_drop_seq_times -= 1
+                        stripped = []
+                        for r in records:
+                            r2 = {"type": r.get("type"), "event": dict(r.get("event") or {})}
+                            r2["event"].pop("seq", None)
+                            stripped.append(r2)
+                        return {"records": stripped, "hasMore": has_more,
+                                "cursor": st.sessions[sid]["cursor"]}
+                    if st.page_missing_seq_times > 0 and records:
+                        # 2.1.23 D-1：**混合页**——只抹掉其中一条记录的 seq，
+                        # 模拟「这一页里有事件缺必要序号」。
+                        st.page_missing_seq_times -= 1
+                        mixed = []
+                        victim = len(records) // 2
+                        for idx, r in enumerate(records):
+                            r2 = {"type": r.get("type"),
+                                  "event": dict(r.get("event") or {})}
+                            if idx == victim:
+                                r2["event"].pop("seq", None)
+                                st.missing_seq_victim[sid] = dict(r.get("event") or {})
+                            mixed.append(r2)
+                        return {"records": mixed, "hasMore": has_more,
+                                "cursor": st.sessions[sid]["cursor"]}
                     return {"records": records, "hasMore": has_more,
                             "cursor": st.sessions[sid]["cursor"]}
                 if method == "session/prompt":
@@ -156,6 +235,8 @@ class FakeDsh:
                         if item.get("type") == "text":
                             text = item.get("text") or ""
                     st.accepted.append({"sessionId": sid, "requestId": req_id, "text": text})
+                    if st.hold_prompts:
+                        return {"accepted": True, "requestId": req_id}
                     # 模拟真 DSH 的 402：上游**接受**了 prompt（HTTP 200、accepted=true），
                     # 但在事件流里落一条 reason.kind=error，与实测样本一致。
                     if st.fail_next or ("FAIL402" in text):
@@ -196,14 +277,39 @@ class FakeDsh:
                     return {"sessionId": sid}
                 if method == "session/modelCatalog":
                     # 真实结构：groups[].id + models[].id + reasoning.efforts[]{id,name}
+                    # 2.1.23 #3：目录里补上 testing 的默认选型（magpie/workbuddy-ai/hy4flash-free，
+                    # 与真 DSH 目录同名）和另一组可选型，否则 PATCH role=testing 会被
+                    # 目录校验判 400 INVALID_SELECTION（那是正确行为，但测不到角色逻辑）。
                     return {"default": {"provider": "fake-provider", "model": "fake-model",
                                         "reasoningEffort": "medium"},
-                            "groups": [{"id": "fake-provider", "name": "Fake Provider",
-                                        "models": [{"id": "fake-model", "name": "Fake Model",
-                                                    "reasoning": {"efforts": [
-                                                        {"id": "low", "name": "Low"},
-                                                        {"id": "medium", "name": "Medium"},
-                                                        {"id": "high", "name": "High"}]}}]}]}
+                            "groups": [
+                                {"id": "fake-provider", "name": "Fake Provider",
+                                 "models": [{"id": "fake-model", "name": "Fake Model",
+                                             "reasoning": {"efforts": [
+                                                 {"id": "low", "name": "Low"},
+                                                 {"id": "medium", "name": "Medium"},
+                                                 {"id": "high", "name": "High"}]}}]},
+                                {"id": "magpie", "name": "Magpie",
+                                 "models": [
+                                     {"id": "workbuddy-ai/hy4flash-free",
+                                      "name": "Hy4 flash (FREE) · WorkBuddy AI"},
+                                     {"id": "workbuddy/hy4flash-free",
+                                      "name": "Hy4 flash (FREE) · WorkBuddy"}]},
+                                {"id": "trae", "name": "Trae",
+                                 "models": [
+                                     {"id": "deepseek-v4.1-flash",
+                                      "name": "DeepSeek V4.1 Flash",
+                                      "reasoning": {"efforts": [
+                                          {"id": "high", "name": "High"},
+                                          {"id": "extra_high", "name": "Extra High"}]}},
+                                     {"id": "deepseek-v4", "name": "DeepSeek V4"}]},
+                                {"id": "beichen", "name": "Beichen",
+                                 "models": [{"id": "gpt-6.3-astra", "name": "GPT-6.3 Astra",
+                                             "reasoning": {"efforts": [
+                                                 {"id": "low", "name": "Low"},
+                                                 {"id": "medium", "name": "Medium"},
+                                                 {"id": "high", "name": "High"}]}}]},
+                            ]}
                 if method == "session/selectModel":
                     return {"selected": {"provider": req.get("provider"),
                                          "model": req.get("model"),

@@ -169,8 +169,10 @@ SCHEMAS = {
         "revision": _s("integer"),
         "defaultInstanceId": _nullable_str(), "defaultWorkspaceId": _nullable_str(),
         "defaultSessionId": _nullable_str(), "idleTimeoutMinutes": _s("integer"),
+        # 2.1.23 #3：三键平级。testing 缺键时服务端按有效映射返回默认选型（不落库）。
         "roles": _obj({"thinking": {"oneOf": [_SELECTION, {"type": "null"}]},
-                       "coding": {"oneOf": [_SELECTION, {"type": "null"}]}},
+                       "coding": {"oneOf": [_SELECTION, {"type": "null"}]},
+                       "testing": {"oneOf": [_SELECTION, {"type": "null"}]}},
                       ["thinking", "coding"]),
     }, ["revision", "roles"]),
 
@@ -330,10 +332,33 @@ SCHEMAS = {
     }, ["observedEventCount", "observedPayloadBytes", "observedTurnCount",
         "coverage", "warningStage"]),
 
+    # 2.1.23 D-4：显式 observe=1 的**本次**观测状态（可选字段）。
+    # 与 usage.coverage 区分开：usage.coverage 是「上次已提交快照」的覆盖度，
+    # usageObservation.coverage 是「本次这次显式观测」的结果。
+    # 与 notifications 的 observationCoverage 是**两个域**，不要混为一谈。
+    "UsageObservation": _obj({
+        "coverage": _s("string", enum=["complete", "partial", "unavailable"],
+                       description="本次显式观测的覆盖度（不是上次快照的）"),
+        "reason": _s("string",
+                     enum=["committed", "trimmed", "page_error", "missing_seq",
+                           "no_progress", "empty_anomaly", "cursor_backwards",
+                           "anchor_mismatch", "stale_boundary", "session_state_failed",
+                           "no_cursor", "no_instance"],
+                     description="本次观测结果的结构化原因"),
+        "committed": _s("boolean", description="本次是否真的提交了可见摘要"),
+        "pages": _s("integer"), "generation": _s("integer"),
+        "batchEventCount": _s("integer"), "nextBeforeSeq": _nullable_int(),
+    }, ["coverage", "reason", "committed"]),
+
     "SessionUsageData": _obj({
         "observedAt": _s("integer"),
         "items": _arr(_ref("SessionUsage")),
         "usage": _ref("SessionUsage"),
+        "usageObservation": {
+            "allOf": [_ref("UsageObservation")],
+            "description": "仅 observe=1 时出现：本次显式观测的结果。"
+                           "observe=0（默认）不带该字段，回包与旧版兼容。",
+        },
     }, ["observedAt", "items", "usage"]),
 
     "ConnectionData": _obj({"instanceId": _s("string"), "endpoint": _s("string"),
@@ -401,7 +426,8 @@ SCHEMAS = {
         "operationId": _s("string"), "sessionId": _s("string"),
         "leaseId": _s("string"), "generation": _s("integer"),
         "workspaceId": _s("string"), "selected": _ref("Selection"),
-        "role": {"oneOf": [_s("string", enum=["thinking", "coding"]), {"type": "null"}]},
+        "role": {"oneOf": [_s("string", enum=["thinking", "coding", "testing"]),
+                           {"type": "null"}]},
         "configRevision": _nullable_int(),
         "defaultBefore": {"oneOf": [_SELECTION, {"type": "null"}]},
         "defaultAfter": {"oneOf": [_SELECTION, {"type": "null"}]},

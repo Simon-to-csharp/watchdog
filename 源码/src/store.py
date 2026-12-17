@@ -17,9 +17,21 @@ from . import errors, logx, paths, roles as rolesx
 # 2.0.7：只新增表/索引，不改既有列语义。schema 修订号从 1 升到 2。
 # 2.1.17：新增 session_usage（会话用量观测摘要），schema 4 → 5。迁移只建表，不动既有列。
 # 2.1.22：新增 pending_notify（派活方待收结果），schema 5 → 6。只建新表与索引，不改既有列。
-SCHEMA_VERSION = 6
+# 2.1.23 #14：新增 usage_observe_progress（增量观测检查点），schema 6 → 7。
+#            只建新表与索引；session_usage 既有列与既有数据一律不动。
+SCHEMA_VERSION = 7
 DEFAULT_IDLE_TIMEOUT_MS = 10 * 60 * 1000  # 规格 §1：默认空闲 10 分钟
 BACKUP_KEEP = 5
+
+
+class _Sentinel:
+    """「不校验」标记：区分「没传」与「传了 None」（后者表示期望当时没有值）。"""
+
+    def __repr__(self) -> str:  # pragma: no cover
+        return "<UNSET>"
+
+
+_SENTINEL = _Sentinel()
 
 DDL = """
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -246,6 +258,27 @@ CREATE TABLE IF NOT EXISTS session_usage (
   warning_stage          INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (instance_id, dsh_session_id)
 );
+
+-- 2.1.23 #14 增量观测检查点（schema 7）。只存序号/计数/时间/代次/锚点，**不存事件正文**。
+-- 与 session_usage 分工：session_usage 存「上次已提交的摘要」，本表存在途批次与已确认边界。
+CREATE TABLE IF NOT EXISTS usage_observe_progress (
+  instance_id            TEXT NOT NULL,
+  dsh_session_id         TEXT NOT NULL,
+  confirmed_seq          INTEGER,
+  batch_upper_seq        INTEGER,
+  next_before_seq        INTEGER,
+  batch_event_count      INTEGER NOT NULL DEFAULT 0,
+  batch_payload_bytes    INTEGER NOT NULL DEFAULT 0,
+  batch_turn_count       INTEGER NOT NULL DEFAULT 0,
+  batch_first_event_at   INTEGER,
+  batch_last_event_at    INTEGER,
+  scan_generation        INTEGER NOT NULL DEFAULT 0,
+  anchor_digest          TEXT,
+  calibrated_version     INTEGER NOT NULL DEFAULT 0,
+  updated_at             INTEGER NOT NULL,
+  PRIMARY KEY (instance_id, dsh_session_id)
+);
+CREATE INDEX IF NOT EXISTS ix_usage_progress_gc ON usage_observe_progress(updated_at);
 """
 
 # 依赖「迁移后新增列」的索引：不能在基线 DDL 里建（旧库执行 DDL 时列还不存在），
@@ -362,6 +395,39 @@ INSERT OR IGNORE INTO pending_notify(request_id, wb_session_id, created_at)
 SELECT request_id, wb_session_id, created_at
 FROM request
 WHERE outcome = 'pending';
+""",
+    # 6 → 7（2.1.23 #14）：增量观测检查点。只建新表与索引，幂等；
+    # 不动 session_usage 既有列与既有数据，无回填需要（旧行首次显式 observe 时做受限校准）。
+    7: """
+CREATE TABLE IF NOT EXISTS usage_observe_progress (
+  instance_id            TEXT NOT NULL,
+  dsh_session_id         TEXT NOT NULL,
+  confirmed_seq          INTEGER,
+  batch_upper_seq        INTEGER,
+  next_before_seq        INTEGER,
+  batch_event_count      INTEGER NOT NULL DEFAULT 0,
+  batch_payload_bytes    INTEGER NOT NULL DEFAULT 0,
+  batch_turn_count       INTEGER NOT NULL DEFAULT 0,
+  batch_first_event_at   INTEGER,
+  batch_last_event_at    INTEGER,
+  scan_generation        INTEGER NOT NULL DEFAULT 0,
+  anchor_digest          TEXT,
+  calibrated_version     INTEGER NOT NULL DEFAULT 0,
+  updated_at             INTEGER NOT NULL,
+  PRIMARY KEY (instance_id, dsh_session_id)
+);
+CREATE INDEX IF NOT EXISTS ix_usage_progress_gc ON usage_observe_progress(updated_at);
+-- 2.1.23 D-2：给**迁移前就存在**的 session_usage 行建 progress 行，并把 calibrated_version
+-- 置为 -1（=「旧行未校准」）。这样新行(0)/旧行未校准(-1)/已校准(>=1) 三者可判别；
+-- 新会话提交后保持 0，永不被误标。已存在的 progress 行不动（幂等）。
+INSERT OR IGNORE INTO usage_observe_progress(
+  instance_id, dsh_session_id, confirmed_seq, batch_upper_seq, next_before_seq,
+  batch_event_count, batch_payload_bytes, batch_turn_count,
+  batch_first_event_at, batch_last_event_at,
+  scan_generation, anchor_digest, calibrated_version, updated_at)
+SELECT instance_id, dsh_session_id, NULL, NULL, NULL, 0, 0, 0, NULL, NULL, 0, NULL, -1,
+       CAST(strftime('%s','now') AS INTEGER) * 1000
+FROM session_usage;
 """,
 }
 
@@ -877,11 +943,15 @@ class Store:
             row = self.conn.execute("SELECT revision, roles_json FROM config WHERE id=1").fetchone()
             revision = int(row["revision"]) if row else 1
             try:
-                roles = json.loads((row["roles_json"] if row else "") or "{}")
+                raw_roles = json.loads((row["roles_json"] if row else "") or "{}")
             except (ValueError, TypeError):
-                roles = {}
-            if not isinstance(roles, dict):
-                roles = {}
+                raw_roles = {}
+            if not isinstance(raw_roles, dict):
+                raw_roles = {}
+            # 2.1.23 #3 / ROLE-5：冻结必须用**有效映射**（缺 testing 键时补默认），
+            # 否则会出现「GET /v2/config 有默认、建会话却报 ROLE_UNCONFIGURED」。
+            # 只读推导，不落库（ROLE-3：默认不因建会话而写盘）。
+            roles = rolesx.effective(raw_roles)
             existing = self.intent_by_operation(wb_session_id, operation_id)
             if existing:
                 return existing, False, {"revision": revision, "roles": roles}
@@ -1006,3 +1076,386 @@ class Store:
             "WHERE instance_id=? AND dsh_session_id=?",
             (int(stage), now_ms(), instance_id, dsh_session_id))
         return self.usage_get(instance_id, dsh_session_id)
+
+    # ---------- usage_observe_progress（2.1.23 #14 增量观测检查点） ----------
+
+    def usage_progress_get(self, instance_id: str, dsh_session_id: str) -> dict | None:
+        """读增量观测检查点；没有则 None（表示还没开始过任何批次）。"""
+        row = self.conn.execute(
+            "SELECT * FROM usage_observe_progress WHERE instance_id=? AND dsh_session_id=?",
+            (instance_id, dsh_session_id)).fetchone()
+        return dict(row) if row else None
+
+    def usage_progress_save_batch(self, instance_id: str, dsh_session_id: str,
+                                  fields: dict, expect_generation: int | None = None,
+                                  expect_confirmed=_SENTINEL,
+                                  expect_batch_upper=_SENTINEL,
+                                  expect_before=_SENTINEL) -> tuple:
+        """OBS-10/OBS-11：**同事务**保存**一页**的累积与排他边界；写时复核代次与旧边界。
+
+        调用方必须在写事务之外完成 RPC（本方法只做落库）。
+        返回 (row, accepted)。accepted=False 表示**过期写**（并发结果应丢弃，不覆盖）。
+
+        四道闸（D-3；全部用**契约 §2.2 既有字段**，无额外列）：
+          1. `expect_generation`：代次必须相同（代次重建后旧结果作废）；
+          2. `expect_confirmed`：已确认边界没被别人推进过（NULL-safe）；
+          3. `expect_batch_upper`：本批固定上界 H 没被别人改过（NULL-safe）；
+          4. `expect_before`：**本页的排他边界没被别人推进过**（NULL-safe）。
+             前三道识别不了「同一代同一批内的进度变化」——两路都从 before=800 出发，
+             快路已存到 400，慢路再写 600 时 gen/C/H 三者仍一致会被放过（D-3 军师指出）。
+        任一项不符 → 整笔丢弃，**不改 confirmed_seq、不改任何计数**。
+        """
+        ts = now_ms()
+        with self.tx() as c:
+            cur = c.execute(
+                "SELECT * FROM usage_observe_progress "
+                "WHERE instance_id=? AND dsh_session_id=?",
+                (instance_id, dsh_session_id)).fetchone()
+            cur_gen = int(cur["scan_generation"]) if cur else 0
+            cur_confirmed = cur["confirmed_seq"] if cur else None
+            cur_upper = cur["batch_upper_seq"] if cur else None
+            cur_before = cur["next_before_seq"] if cur else None
+            if expect_generation is not None and int(expect_generation) != cur_gen:
+                return None, False
+            if expect_confirmed is not _SENTINEL:
+                want = None if expect_confirmed is None else int(expect_confirmed)
+                have = None if cur_confirmed is None else int(cur_confirmed)
+                if want != have:
+                    return None, False
+            if expect_batch_upper is not _SENTINEL:
+                want_u = None if expect_batch_upper is None else int(expect_batch_upper)
+                have_u = None if cur_upper is None else int(cur_upper)
+                if want_u != have_u:
+                    return None, False
+            if expect_before is not _SENTINEL:
+                want_b = None if expect_before is None else int(expect_before)
+                have_b = None if cur_before is None else int(cur_before)
+                if want_b != have_b:
+                    return None, False
+            c.execute(
+                "INSERT INTO usage_observe_progress(instance_id,dsh_session_id,confirmed_seq,"
+                "batch_upper_seq,next_before_seq,batch_event_count,batch_payload_bytes,"
+                "batch_turn_count,batch_first_event_at,batch_last_event_at,"
+                "scan_generation,anchor_digest,calibrated_version,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(instance_id,dsh_session_id) DO UPDATE SET "
+                "confirmed_seq=excluded.confirmed_seq,"
+                "batch_upper_seq=excluded.batch_upper_seq,"
+                "next_before_seq=excluded.next_before_seq,"
+                "batch_event_count=excluded.batch_event_count,"
+                "batch_payload_bytes=excluded.batch_payload_bytes,"
+                "batch_turn_count=excluded.batch_turn_count,"
+                "batch_first_event_at=excluded.batch_first_event_at,"
+                "batch_last_event_at=excluded.batch_last_event_at,"
+                "scan_generation=excluded.scan_generation,"
+                "anchor_digest=excluded.anchor_digest,"
+                "calibrated_version=excluded.calibrated_version,"
+                "updated_at=excluded.updated_at",
+                (instance_id, dsh_session_id,
+                 fields.get("confirmed_seq"), fields.get("batch_upper_seq"),
+                 fields.get("next_before_seq"),
+                 int(fields.get("batch_event_count") or 0),
+                 int(fields.get("batch_payload_bytes") or 0),
+                 int(fields.get("batch_turn_count") or 0),
+                 fields.get("batch_first_event_at"), fields.get("batch_last_event_at"),
+                 int(fields.get("scan_generation") or 0),
+                 fields.get("anchor_digest"),
+                 int(fields.get("calibrated_version") or 0),
+                 int(fields.get("updated_at") or ts)))
+        row = self.usage_progress_get(instance_id, dsh_session_id)
+        return row, True
+
+    def usage_reset_generation(self, instance_id: str, dsh_session_id: str,
+                               new_upper: int | None, reason: str = "",
+                               expect_generation: int | None = None,
+                               expect_confirmed=_SENTINEL,
+                               expect_batch_upper=_SENTINEL,
+                               expect_before=_SENTINEL,
+                               clear_summary: bool = True,
+                               next_calibrated_version: int = 0) -> tuple:
+        """OBS-15 / D-3：**一个事务**完成换代（重置的唯一原子动作）。
+
+        用途：游标倒退、锚点不匹配（`clear_summary=True`），或旧摘要不可信时的独立重建
+        （`clear_summary=False` + `next_calibrated_version=-2`）。
+
+        事务内顺序（任何一步失败整体回滚）：
+          1. 复核读时拿到的 gen / confirmed / batch_upper / before（任一不符 → 返回过期，**什么都不改**）；
+          2. `scan_generation + 1`；
+          3. 批次累积与边界清零；`confirmed_seq = NULL`；`batch_upper_seq = new_upper`；
+             `next_before_seq = NULL`；`anchor_digest = NULL`；
+             **`calibrated_version = next_calibrated_version`（同一事务写，D-B7）**；
+          4. `session_usage` 摘要作废（仅 `clear_summary=True`）：through/计数/首尾清零、
+             `coverage='partial'`；**`warning_stage` 保留不降**（OBS-4）。
+
+        **D-B7（为什么校准标记必须在同一事务）**：早期实现是「先 reset（写 0）→ 再 save（写 -2）」
+        两步。若进程在两步之间中断，库里留下 `gen+1 / calib=0 / C=NULL / H=H` + 旧 partial 摘要，
+        下一轮会把它当**新会话**（calib=0）→ 不替换、直接相加 → 跨代相加（复审探针 C1：
+        140 应为 110）。现在标记与换代同事务，中断后状态一定是 `calib=-2`，
+        下一轮 `is_rebuilding=True` 继续重建，最终 `commit(replace=True)` 替换。
+
+        **迟到的 reset 不能清掉另一路刚提交的新结果**：因为新提交会推进 gen/边界，
+        第 1 步复核就会失败 → 返回 accepted=False，一滴不动（D-3 要求）。
+
+        返回 (progress_row, accepted)。
+        """
+        ts = now_ms()
+        next_calib = int(next_calibrated_version or 0)
+        with self.tx() as c:
+            cur = c.execute(
+                "SELECT * FROM usage_observe_progress "
+                "WHERE instance_id=? AND dsh_session_id=?",
+                (instance_id, dsh_session_id)).fetchone()
+            cur_gen = int(cur["scan_generation"]) if cur else 0
+            cur_confirmed = cur["confirmed_seq"] if cur else None
+            cur_upper = cur["batch_upper_seq"] if cur else None
+            cur_before = cur["next_before_seq"] if cur else None
+            if expect_generation is not None and int(expect_generation) != cur_gen:
+                return None, False
+            for label, expect, have in (
+                    ("confirmed", expect_confirmed, cur_confirmed),
+                    ("batch_upper", expect_batch_upper, cur_upper),
+                    ("before", expect_before, cur_before)):
+                if expect is _SENTINEL:
+                    continue
+                want = None if expect is None else int(expect)
+                got = None if have is None else int(have)
+                if want != got:
+                    return None, False
+
+            c.execute(
+                "INSERT INTO usage_observe_progress(instance_id,dsh_session_id,confirmed_seq,"
+                "batch_upper_seq,next_before_seq,batch_event_count,batch_payload_bytes,"
+                "batch_turn_count,batch_first_event_at,batch_last_event_at,"
+                "scan_generation,anchor_digest,calibrated_version,updated_at) "
+                "VALUES(?,?,NULL,?,NULL,0,0,0,NULL,NULL,?,NULL,?,?) "
+                "ON CONFLICT(instance_id,dsh_session_id) DO UPDATE SET "
+                "confirmed_seq=NULL,batch_upper_seq=excluded.batch_upper_seq,"
+                "next_before_seq=NULL,batch_event_count=0,batch_payload_bytes=0,"
+                "batch_turn_count=0,batch_first_event_at=NULL,batch_last_event_at=NULL,"
+                "scan_generation=excluded.scan_generation,anchor_digest=NULL,"
+                "calibrated_version=excluded.calibrated_version,"
+                "updated_at=excluded.updated_at",
+                (instance_id, dsh_session_id, new_upper, cur_gen + 1, next_calib, ts))
+
+            if clear_summary:
+                c.execute(
+                    "UPDATE session_usage SET observed_through_seq=NULL, "
+                    "observed_event_count=0, observed_payload_bytes=0, observed_turn_count=0, "
+                    "first_event_at=NULL, last_event_at=NULL, last_observed_at=?, "
+                    "coverage='partial' WHERE instance_id=? AND dsh_session_id=?",
+                    (ts, instance_id, dsh_session_id))
+
+        logx.log("usage.progress.reset", "换代完成（单事务）", sid=dsh_session_id,
+                 instance=instance_id, generation=cur_gen + 1,
+                 newUpper=new_upper, reason=reason, clearSummary=clear_summary,
+                 calibratedVersion=next_calib)
+        return self.usage_progress_get(instance_id, dsh_session_id), True
+
+    def usage_progress_reset(self, instance_id: str, dsh_session_id: str,
+                             reason: str = "") -> dict:
+        """旧接口（保留兼容）：只换代、不动摘要。新代码请用 `usage_reset_generation`。"""
+        row, _ok = self.usage_reset_generation(instance_id, dsh_session_id, None,
+                                               reason=reason, clear_summary=False)
+        return row or {}
+
+    def usage_commit_batch(self, instance_id: str, dsh_session_id: str,
+                           batch: dict, new_confirmed: int | None,
+                           expect_generation: int | None = None,
+                           calibrated_version: int | None = None,
+                           expect_confirmed=_SENTINEL,
+                           expect_batch_upper=_SENTINEL,
+                           expect_before=_SENTINEL,
+                           anchor_digest: str | None = None,
+                           replace: bool = False) -> tuple:
+        """OBS-12：**完整覆盖**才一次性提交到 session_usage、推进 C、清工作进度。
+
+        batch 字段（均为本批去重后的增量）：
+            event_count / payload_bytes / turn_count / first_event_at / last_event_at
+        new_confirmed：本批确认后的 C（作为新的 observed_through_seq）
+
+        **D-B1 并发闸**（用契约既有字段，无额外列 —— D-B6）：同一事务里先复核三道闸，
+        任一不符整体丢弃、不写任何计数：
+          1. `expect_generation`：代次必须相同；
+          2. `expect_confirmed`（NULL-safe）：**已确认边界必须没被别人推进过**。
+             这是关键：commit 本身不推进 generation，只比 generation 两路会各提交一次
+             （复审实测 observed_event_count=40，应为 20）。
+          3. `expect_batch_upper`（NULL-safe）：本批固定上界 H 没被别人改过。
+        另：`new_confirmed` 若**不大于**当前 confirmed，说明是过期/回退提交，也丢弃（防 C 回退）。
+
+        事务内随后：
+          · 把增量并入 session_usage（计数/字节/轮次相加、first=min、last=max、coverage=complete）；
+          · warning_stage 按新总量重算，只升不降（OBS-4）；
+          · 推进 confirmed_seq = new_confirmed、清空批次累积与边界、
+            写 anchor_digest（D-B3 要用它做「历史是否被替换」的比对）。
+        """
+        ts = now_ms()
+        with self.tx() as c:
+            cur = c.execute(
+                "SELECT * FROM usage_observe_progress "
+                "WHERE instance_id=? AND dsh_session_id=?",
+                (instance_id, dsh_session_id)).fetchone()
+            cur_gen = int(cur["scan_generation"]) if cur else 0
+            cur_confirmed = cur["confirmed_seq"] if cur else None
+            cur_upper = cur["batch_upper_seq"] if cur else None
+            cur_before = cur["next_before_seq"] if cur else None
+            if expect_generation is not None and int(expect_generation) != cur_gen:
+                return None, None, False
+            if expect_confirmed is not _SENTINEL:
+                want = None if expect_confirmed is None else int(expect_confirmed)
+                have = None if cur_confirmed is None else int(cur_confirmed)
+                if want != have:
+                    return None, None, False
+            if expect_batch_upper is not _SENTINEL:
+                want_u = None if expect_batch_upper is None else int(expect_batch_upper)
+                have_u = None if cur_upper is None else int(cur_upper)
+                if want_u != have_u:
+                    return None, None, False
+            if expect_before is not _SENTINEL:
+                want_b = None if expect_before is None else int(expect_before)
+                have_b = None if cur_before is None else int(cur_before)
+                if want_b != have_b:
+                    return None, None, False
+            # 防 C 回退：新边界必须严格大于已确认边界（除非首次）
+            # 例外：replace（旧摘要不可信的独立重建）时 C 是从 NULL 重新确立的，
+            # 旧 C 只代表「旧那份不可信摘要」的口径，不构成回退。
+            if (not replace) and cur_confirmed is not None and new_confirmed is not None:
+                if int(new_confirmed) <= int(cur_confirmed):
+                    return None, None, False
+
+            prev = c.execute(
+                "SELECT * FROM session_usage WHERE instance_id=? AND dsh_session_id=?",
+                (instance_id, dsh_session_id)).fetchone()
+            prev = dict(prev) if prev else {}
+            n_new = int(batch.get("event_count") or 0)
+            b_new = int(batch.get("payload_bytes") or 0)
+            t_new = int(batch.get("turn_count") or 0)
+            b_first = batch.get("first_event_at")
+            b_last = batch.get("last_event_at")
+
+            if replace:
+                # D-2：旧摘要**不可信**时的独立重建——用重建结果**替换**，不与旧值相加。
+                # （旧 partial 只见 71~100、count=30，新历史到 110：相加得 40 是假完整；
+                #   替换后是 110，才是真值。）
+                n_total = n_new
+                b_total = b_new
+                t_total = t_new
+                first_at = b_first
+                last_at = b_last
+            else:
+                n_total = int(prev.get("observed_event_count") or 0) + n_new
+                b_total = int(prev.get("observed_payload_bytes") or 0) + b_new
+                t_total = int(prev.get("observed_turn_count") or 0) + t_new
+                # OBS-14：向前回扫时 first 取更早（min），last 取更晚（max）
+                p_first = prev.get("first_event_at")
+                if p_first is None:
+                    first_at = b_first
+                elif b_first is None:
+                    first_at = p_first
+                else:
+                    first_at = min(int(p_first), int(b_first))
+                p_last = prev.get("last_event_at")
+                if p_last is None:
+                    last_at = b_last
+                elif b_last is None:
+                    last_at = p_last
+                else:
+                    last_at = max(int(p_last), int(b_last))
+            # OBS-4：warning_stage 只升不降
+            from . import usage as usagex
+            stage_new = usagex.stage_for(n_total, b_total)
+            cur_stage = int(prev.get("warning_stage") or 0)
+            stage_keep = max(cur_stage, stage_new)
+
+            c.execute(
+                "INSERT INTO session_usage(instance_id,dsh_session_id,observed_through_seq,"
+                "observed_event_count,observed_payload_bytes,observed_turn_count,"
+                "first_event_at,last_event_at,last_observed_at,coverage,"
+                "measurement_version,warning_stage) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(instance_id,dsh_session_id) DO UPDATE SET "
+                "observed_through_seq=excluded.observed_through_seq,"
+                "observed_event_count=excluded.observed_event_count,"
+                "observed_payload_bytes=excluded.observed_payload_bytes,"
+                "observed_turn_count=excluded.observed_turn_count,"
+                "first_event_at=excluded.first_event_at,"
+                "last_event_at=excluded.last_event_at,"
+                "last_observed_at=excluded.last_observed_at,"
+                "coverage=excluded.coverage,"
+                "measurement_version=excluded.measurement_version,"
+                "warning_stage=excluded.warning_stage",
+                (instance_id, dsh_session_id, new_confirmed, n_total, b_total, t_total,
+                 first_at, last_at, ts, "complete",
+                 usagex.MEASUREMENT_VERSION, stage_keep))
+
+            # 推进 C、清工作进度（批次结束）
+            calib = (int(calibrated_version)
+                     if calibrated_version is not None else
+                     int(cur["calibrated_version"] if cur else 0))
+            keep_anchor = (anchor_digest if anchor_digest is not None
+                           else (cur["anchor_digest"] if cur else None))
+            c.execute(
+                "INSERT INTO usage_observe_progress(instance_id,dsh_session_id,confirmed_seq,"
+                "batch_upper_seq,next_before_seq,batch_event_count,batch_payload_bytes,"
+                "batch_turn_count,batch_first_event_at,batch_last_event_at,"
+                "scan_generation,anchor_digest,calibrated_version,updated_at) "
+                "VALUES(?,?,?,NULL,NULL,0,0,0,NULL,NULL,?,?,?,?) "
+                "ON CONFLICT(instance_id,dsh_session_id) DO UPDATE SET "
+                "confirmed_seq=excluded.confirmed_seq,"
+                "batch_upper_seq=NULL,next_before_seq=NULL,batch_event_count=0,"
+                "batch_payload_bytes=0,batch_turn_count=0,batch_first_event_at=NULL,"
+                "batch_last_event_at=NULL,"
+                "anchor_digest=excluded.anchor_digest,"
+                "calibrated_version=excluded.calibrated_version,"
+                "updated_at=excluded.updated_at",
+                (instance_id, dsh_session_id, new_confirmed, cur_gen,
+                 keep_anchor, calib, ts))
+
+        usage_row = self.usage_get(instance_id, dsh_session_id)
+        prog_row = self.usage_progress_get(instance_id, dsh_session_id)
+        if stage_keep > cur_stage:
+            logx.log("usage.stage", "会话用量阶段跨越", sid=dsh_session_id,
+                     instance=instance_id, stage=stage_keep,
+                     events=n_total, bytes=b_total)
+        return usage_row, prog_row, True
+
+    def usage_reset_counts(self, instance_id: str, dsh_session_id: str) -> None:
+        """OBS-15：会话历史被替换后，把该会话已证实的摘要**清零**（准备重扫）。
+
+        为什么要清：`usage_commit_batch` 是「加到已有值上」，而旧摘要统计的是**另一份历史**。
+        不清零就会「旧值 + 新历史」双重计（D14-2 实测：基准 40、产品 80）。
+        **只动这一条** `(instance_id, dsh_session_id)` 记录，别的会话与别的表一律不碰。
+        `warning_stage` 保留不降（OBS-4：阶段只升不降，提醒过就不再重复弹）。
+        """
+        ts = now_ms()
+        with self.tx() as c:
+            c.execute(
+                "UPDATE session_usage SET observed_through_seq=NULL, "
+                "observed_event_count=0, observed_payload_bytes=0, observed_turn_count=0, "
+                "first_event_at=NULL, last_event_at=NULL, last_observed_at=?, "
+                "coverage='partial' WHERE instance_id=? AND dsh_session_id=?",
+                (ts, instance_id, dsh_session_id))
+
+    def usage_mark_calibrated(self, instance_id: str, dsh_session_id: str,
+                              version: int) -> dict | None:
+        """OBS-2：把 calibrated_version 置为当前版本（旧行受限校准完成的标记）。
+
+        **2.1.23 D-B3 返工**：这个方法原本没有调用点（死代码）。现在由
+        `usage.observe_incremental()` 在「旧行校准完成的那次提交」里**显式调用**，
+        用来区分「做过受限校准的旧行」与「新行」（OBS-D1 指出的语义漂移）。
+
+        用 upsert 而不是 UPDATE：旧库（schema 6 升上来）可能还没有 progress 行，
+        直接 UPDATE 会影响 0 行、标记丢失。
+        """
+        ts = now_ms()
+        with self.tx() as c:
+            c.execute(
+                "INSERT INTO usage_observe_progress(instance_id,dsh_session_id,confirmed_seq,"
+                "batch_upper_seq,next_before_seq,batch_event_count,batch_payload_bytes,"
+                "batch_turn_count,batch_first_event_at,batch_last_event_at,"
+                "scan_generation,anchor_digest,calibrated_version,updated_at) "
+                "VALUES(?,?,NULL,NULL,NULL,0,0,0,NULL,NULL,0,NULL,?,?) "
+                "ON CONFLICT(instance_id,dsh_session_id) DO UPDATE SET "
+                "calibrated_version=excluded.calibrated_version,"
+                "updated_at=excluded.updated_at",
+                (instance_id, dsh_session_id, int(version), ts))
+        return self.usage_progress_get(instance_id, dsh_session_id)

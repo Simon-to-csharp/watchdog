@@ -23,14 +23,15 @@ curl -s -X POST -H "X-Wb-Session-Id: <你的 WorkBuddy 会话 id>" \
 
 端口以 `/status` 返回的 `port` 为准。看门狗端口按以下规则确定：带 `--port N` 且空闲就使用 N，被占用直接 409；没有 `--port` 时沿用 `runtime.json` 中上次端口，前提是端口不是 7789 且空闲；否则从 `7790–7799` 选择第一个空闲端口；`7789` 永不使用。你不得自行改端口、改 `runtime.json`、重启或关闭看门狗。
 
-## 3. 建会话与两种角色
+## 3. 建会话与三种角色
 
-角色含义如下：
+角色含义如下（三个角色平级，都能自由换供应商和模型）：
 
 | 角色 | 用途 |
 |---|---|
 | `thinking` | 推理、出方案、审方案 |
 | `coding` | 写代码、改文件 |
+| `testing` | 测试、回归验证、按用例跑检查（不含推理与写码的主体工作） |
 
 先取得工作区：
 
@@ -48,7 +49,11 @@ curl -s -X POST http://127.0.0.1:{port}/v2/sessions \
   -d '{"operationId":"<唯一键>","workspaceId":"<工作区 id>","role":"coding"}'
 ```
 
-返回 `sessionId`、`leaseId`、`generation`、`onboarding` 和实际模型 `selected`。`thinking` 与 `coding` 都是 DSH 侧会话。派活前核对新建会话返回的实际角色、模型/供应商和会话 ID，并按任务选择 thinking 或 coding。失败时先记录响应中的 `failureCode`、`error.code`、`error.message` 和原始响应；只在错误码/原文明确支持时归类为配额、凭据、连接或任务执行失败。角色/模型账户的单次实测结果只作为该次现场证据，不推定其他账户或环境相同。
+返回 `sessionId`、`leaseId`、`generation`、`onboarding` 和实际模型 `selected`。`thinking`、`coding`、`testing` 都是 DSH 侧会话。派活前核对新建会话返回的实际角色、模型/供应商和会话 ID，并按任务选角色。失败时先记录响应中的 `failureCode`、`error.code`、`error.message` 和原始响应；只在错误码/原文明确支持时归类为配额、凭据、连接或任务执行失败。角色/模型账户的单次实测结果只作为该次现场证据，不推定其他账户或环境相同。
+
+`testing` 的默认选型是 `magpie / workbuddy-ai/hy4flash-free`（不含思考档位）。**这个默认只在内存里生效，不会写进配置**；界面上点「保存测试默认」才真正落盘。想清空它就显式 PATCH `{"roles":{"testing":null}}`——显式 null 是「已清空」，重启不会被补回默认。只提交 `{thinking,coding}` 的旧客户端保存**不会**清掉已设的 testing。
+
+单次覆盖（不改默认、不影响别的角色）：建会话时只传 `selection={provider,model,reasoningEffort?}` 并**省略 role**，返回的 `role` 可能为 null，表示"仅本次"。`role` 与 `selection` 同时传是 400（二选一）。
 
 新建 DSH 会话后，第一条投递只发送提示词学习与 `[ACK]` 请求，并携带本次建会话返回的 `leaseId` 和 `generation`。收到明确 `[ACK]` 后，再用第二条独立投递发送任务正文；不得把“先 ACK”和任务正文放在同一条投递中。若 ACK 未到，按 wait/状态事实继续核查，不把沉默视为 ACK。
 

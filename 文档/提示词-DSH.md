@@ -87,6 +87,25 @@ python {dispatchTool} <任务.json> <标签> --wait --port {port} --session <Wor
 
 看门狗侧仍可用 `GET /v2/requests/<requestId>/wait?timeoutSec=300` 观察同一请求的终态（这是同一份状态的另一种读法，不产生新请求）。终态以 `outcome` 与 `data.evidence.reason.kind` 分层判读；`sendState: accepted` 只代表入队，不代表 DSH 已处理成功。
 
+### 4.4 看门狗的三个角色（建会话用）
+
+看门狗按「角色」存三套供应商/模型绑定，三个角色**平级**，都能自由换供应商和模型：
+
+| 角色 | 用途 |
+|---|---|
+| `thinking` | 推理、出方案、审方案 |
+| `coding` | 写代码、改文件 |
+| `testing` | 测试、回归验证、按用例跑检查（不含推理与写码的主体工作） |
+
+`testing` 的默认选型是 `magpie / workbuddy-ai/hy4flash-free`（不含思考档位）。**这个默认只在内存里生效，不会写进配置**，所以：
+
+- 界面上看到 testing 有值 ≠ 它已落盘；点「保存测试默认」才真正写入 `roles_json`。
+- 想清空它就显式 PATCH `{"roles":{"testing":null}}`——**显式 null 是「已清空」**，重启不会被补回默认。
+- 只提交 `{thinking,coding}` 的旧客户端保存**不会**清掉已设的 testing（缺键保留）。
+- `GET /v2/config` 的 `roles` 返回的是**有效映射**（缺 testing 键时含内存默认），与界面、建会话冻结用的是同一份规则。
+
+`POST /v2/sessions` 用 `role` 指定角色；只想这一次换个模型就只传 `selection` 并省略 `role`（不改默认，返回的 `role` 可能为 null，表示「仅本次」）。两者同时传是 400。错误分四档：角色没配 `409 ROLE_UNCONFIGURED`、目录读不到 `503 CATALOG_UNAVAILABLE`、型号/档位不在目录 `400 INVALID_SELECTION`、模型在目录但运行失败则保留真实上游原因（不会伪报型号不存在，也不会静默换型号/供应商）。
+
 ## 5. 协作规矩
 
 - 沟通只用于核实事实、完成任务和形成可交付结论。
