@@ -1,6 +1,6 @@
 {
   "version": "2.1.23",
-  "count": 39,
+  "count": 38,
   "files": {
     "tests/_c6_diag.py": "aedfeeb5b9f1c5a0",
     "tests/_d9_migrate_probe.py": "be6693dc582c9234",
@@ -39,8 +39,7 @@
     "tests/v223_obs2_exit_codes.py": "40be3ded4df42424",
     "tests/v223_obs_e2_injection.py": "9fc8d8e852d5361d",
     "tests/v223_r_pairing_red.py": "25eb9cff6ef723f5",
-    "tests/v223_readonly_dir.py": "16687ed3d12a85cc",
-    "tests/v223_testing_role_red.py": "042b7a539f8e852f"
+    "tests/v223_readonly_dir.py": "16687ed3d12a85cc"
   },
   "auditIssues": {
     "tests/_iso223.py": [
@@ -54,9 +53,6 @@
     ],
     "tests/v223_c_testing_green.py": [
       "7790 出现在非禁止语境：阶段 A 的 `v223_testing_role_red.py` 里 T-1/T-2 打的是**现"
-    ],
-    "tests/v223_testing_role_red.py": [
-      "7790 出现在非禁止语境：PROD = \"http://127.0.0.1:7790\""
     ]
   }
 }
